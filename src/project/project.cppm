@@ -180,9 +180,9 @@ struct Project {
     std::optional<index::WriterLock> writer_lock;
 
     /// open(), opening the index as its writer, found the writer lock held
-    /// elsewhere and left the index closed, for the run to wait for the lock
-    /// (wait_for_writer) and open it then (open_index): until then the index
-    /// takes no build's entries, which opening it would overwrite.
+    /// elsewhere and opened the current database read-only when one exists.
+    /// The run waits for the lock (wait_for_writer) and replaces that snapshot
+    /// with the new writer's (open_index); a server keeps serving meanwhile.
     bool index_waits = false;
 
     /// Index blob persistence, opened together with the cache store.
@@ -190,6 +190,10 @@ struct Project {
     /// every index structure that borrows database bytes (`shards`), so
     /// destruction runs shards → database → store.
     std::unique_ptr<index::BlobDatabase> database;
+
+    /// The header bytes of the read-only snapshot currently serving, used to
+    /// avoid rebinding views when the writer has committed nothing new.
+    std::optional<std::string> snapshot_header;
 
     /// What the project watches on disk besides the files it reads; nothing
     /// until its owner watches the databases (watch_databases).
@@ -417,6 +421,22 @@ struct Project {
         llvm::SmallVector<CanonicalPath> files;
     };
 
+    struct WriterWaitOptions {
+        /// Wait until the lock is acquired or the task is cancelled, rather
+        /// than failing after the batch timeout.
+        bool indefinitely = false;
+    };
+
+    struct SavedStateOptions {
+        /// Keep in-memory PCH/PCM entries and add records only for keys they
+        /// do not already hold, instead of replacing them with the database's.
+        bool merge_precompiled = false;
+
+        /// Load the database's serialized context choices. A server taking
+        /// over an index leaves this off and serializes its live choices.
+        bool load_choices = true;
+    };
+
     /// What open() found.
     struct Opened {
         /// The build's translation units: the indexing pass's work list,
@@ -449,16 +469,28 @@ struct Project {
     Opened open(const OpenOptions& options);
 
     /// The writer lock open() found held elsewhere, once its holder lets it
-    /// go — a server restarting saves on the way out — within a bounded
-    /// wait (`CLICE_TEST_WRITER_WAIT_MS` for the tests); nullopt when it
-    /// still holds it then.
-    async::task<std::optional<index::WriterLock>> wait_for_writer();
+    /// go — a server restarting saves on the way out. Batch runs wait within
+    /// a bounded timeout (`CLICE_TEST_WRITER_WAIT_MS` for the tests); the
+    /// editor waits indefinitely while serving its read-only snapshot.
+    async::task<std::optional<index::WriterLock>> wait_for_writer(WriterWaitOptions options);
 
-    /// The index open() left closed (index_waits), as its writer under
-    /// `lock`. What the index remembers of the build joins first — the
-    /// databases of earlier sessions, the provisional members — then the
-    /// saved state loads as open() loads it, completing `opened` as open()
-    /// would have: its members, and why the cache cannot be used. Returns
+    /// Advance the read-only index to the writer's latest committed header,
+    /// apply the old snapshot's disk changes to `open`, then rebind its views.
+    /// Null when there is no new header or the snapshot cannot be read.
+    std::optional<Affected> refresh_index(llvm::ArrayRef<OpenFile> open);
+
+    /// Refresh the disk observations of files in the current index, before
+    /// their changes are applied or a newer snapshot replaces it.
+    void look_at_index();
+
+    /// Why the writer lock under the project's cache directory cannot be used.
+    std::string writer_lock_error() const;
+
+    /// Replace the read-only snapshot open() left while another writer held
+    /// the lock (index_waits) with the new writer's under `lock`. What its
+    /// index remembers of the build joins first — the databases of earlier
+    /// sessions, the provisional members — then the dependency graph and saved
+    /// state load again, completing `opened` as open() would have. Returns
     /// what the joined members changed, for the owner to follow.
     CDBDiff open_index(index::WriterLock lock, Opened& opened);
 
@@ -1308,7 +1340,8 @@ struct Project {
     /// wake, so a waker never observes an index as current that the report
     /// just declared stale; and tell of its serving-index changes
     /// (on_index_changed).
-    void take_report(const index::IndexReport& report);
+    void take_report(const index::IndexReport& report,
+                     ReindexReason reason = ReindexReason::ContentChanged);
 
     /// Persist the index and the precompiled store's manifest as they stand, a
     /// pass running or not: a cold pass covers the whole project, and a
@@ -1341,7 +1374,7 @@ struct Project {
     /// persistence off for the session. False when the database's header is
     /// of another format or corrupt: a reader must report an unusable cache
     /// instead of an empty index.
-    bool load_saved(bool reconcile, index::IndexReport& report);
+    bool load_saved(bool reconcile, index::IndexReport& report, SavedStateOptions options);
 
     /// Persist what the project's database carries: the index's dirty state
     /// (ProjectIndex::begin_save), then the members, the precompiled
@@ -1387,7 +1420,7 @@ struct Project {
 
     /// Restore the precompiled records a database held: the PCH and PCM entries
     /// whose blobs the precompiled store still has, and the self-containment checks.
-    void load_precompiled_records(llvm::StringRef bytes);
+    void load_precompiled_records(llvm::StringRef bytes, SavedStateOptions options);
 };
 
 /// Whether a database file's free pages are worth a compact copy: a quarter

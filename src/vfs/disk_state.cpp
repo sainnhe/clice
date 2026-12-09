@@ -95,6 +95,12 @@ void DiskState::restore_pair(Fid fid, const Stamp& stamp, std::uint64_t hash) {
     }
 }
 
+void DiskState::reload_pair(Fid fid, const Stamp& stamp, std::uint64_t hash) {
+    if(!files.contains(fid)) {
+        restored[fid] = Pair{.stamp = stamp, .hash = hash};
+    }
+}
+
 std::optional<std::uint64_t> DiskState::restored_hash(Fid fid, const Stamp& stamp) const {
     if(files.contains(fid)) {
         return std::nullopt;

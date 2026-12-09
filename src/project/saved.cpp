@@ -375,9 +375,9 @@ async::task<> Project::save(index::SearchRebuild search, bool include_index) {
     }
 }
 
-void Project::take_report(const index::IndexReport& report) {
+void Project::take_report(const index::IndexReport& report, ReindexReason reason) {
     for(auto id: report.reindex()) {
-        background_index.enqueue(id, ReindexReason::ContentChanged);
+        background_index.enqueue(id, reason);
     }
     if(!report.index_changed().empty()) {
         on_index_changed.emit(report.index_changed());
@@ -675,7 +675,7 @@ async::task<index::IndexReport> Project::shrink_database() {
     co_return report;
 }
 
-bool Project::load_saved(bool reconcile, index::IndexReport& report) {
+bool Project::load_saved(bool reconcile, index::IndexReport& report, SavedStateOptions options) {
     if(!database) {
         return true;
     }
@@ -687,10 +687,12 @@ bool Project::load_saved(bool reconcile, index::IndexReport& report) {
     // load (and self-validate) beside any index state.
     auto load_metadata = [&] {
         if(auto records = db.read(index::BlobKind::PrecompiledRecords, "artifacts")) {
-            load_precompiled_records(records.buffer->getBuffer());
+            load_precompiled_records(records.buffer->getBuffer(), options);
         }
-        if(auto choices = db.read(index::BlobKind::ContextChoices, "contexts")) {
-            this->choices.bytes = choices.buffer->getBuffer().str();
+        if(options.load_choices) {
+            if(auto choices = db.read(index::BlobKind::ContextChoices, "contexts")) {
+                this->choices.bytes = choices.buffer->getBuffer().str();
+            }
         }
     };
 
@@ -825,7 +827,7 @@ std::string Project::serialize_precompiled_records() {
     return std::move(*json);
 }
 
-void Project::load_precompiled_records(llvm::StringRef bytes) {
+void Project::load_precompiled_records(llvm::StringRef bytes, SavedStateOptions options) {
     if(bytes.empty()) {
         return;
     }
@@ -858,8 +860,15 @@ void Project::load_precompiled_records(llvm::StringRef bytes) {
     // CacheStore::max_unused.
     if(precompiled_store) {
         auto& precompiled = *precompiled_store;
+        auto find = [&](llvm::StringRef ns, llvm::StringRef key, bool aux = false) {
+            return precompiled.read_only() ? precompiled.find(ns, key, aux)
+                                           : precompiled.adopt(ns, key, aux);
+        };
         bool pch_format_ok = data.pch_index_format == index::index_format_version;
         for(auto& entry: data.pch) {
+            if(options.merge_precompiled && pchs.contains(entry.key)) {
+                continue;
+            }
             if(!entry.blob) {
                 precompiled.invalidate("pch", entry.key);
                 continue;
@@ -868,7 +877,7 @@ void Project::load_precompiled_records(llvm::StringRef bytes) {
                 precompiled.invalidate("pch", *entry.blob);
                 continue;
             }
-            auto pch_path = precompiled.find("pch", *entry.blob);
+            auto pch_path = find("pch", *entry.blob);
             if(!pch_path)
                 continue;
             // A preamble's PCH without its pch.idx index is an incomplete pair
@@ -876,7 +885,7 @@ void Project::load_precompiled_records(llvm::StringRef bytes) {
             // rebuilds both.
             std::optional<std::string> index_path;
             if(!entry.whole_file) {
-                index_path = precompiled.find("pch", *entry.blob, /*aux=*/true);
+                index_path = find("pch", *entry.blob, /*aux=*/true);
                 if(!index_path) {
                     precompiled.invalidate("pch", *entry.blob);
                     continue;
@@ -895,22 +904,27 @@ void Project::load_precompiled_records(llvm::StringRef bytes) {
         }
 
         for(auto& entry: data.pcm) {
+            auto source = table.file(entry.source_file);
+            if(source && options.merge_precompiled &&
+               pcms.contains(module_node(*source, entry.context.value_or(0)))) {
+                continue;
+            }
             if(!entry.blob) {
                 precompiled.invalidate("pcm", entry.key);
                 continue;
             }
-            auto pcm_path = precompiled.find("pcm", *entry.blob);
+            auto pcm_path = find("pcm", *entry.blob);
             if(!pcm_path)
                 continue;
             // A dep-less entry is an unvalidatable snapshot that would blindly
             // serve a stale PCM (the key embeds no content). Drop it and let
             // the module rebuild once.
-            auto source = table.file(entry.source_file);
             if(entry.deps.empty() || !source) {
                 precompiled.invalidate("pcm", *entry.blob);
                 continue;
             }
-            auto& st = pcms[module_node(*source, entry.context.value_or(0))];
+            auto module = module_node(*source, entry.context.value_or(0));
+            auto& st = pcms[module];
             st.path = *pcm_path;
             st.key = entry.key;
             st.blob = std::move(*entry.blob);
@@ -926,7 +940,11 @@ void Project::load_precompiled_records(llvm::StringRef bytes) {
         if(!header) {
             continue;
         }
-        hosting.self_containment.commit({*header, saved.command},
+        SelfContainmentKey key{*header, saved.command};
+        if(options.merge_precompiled && hosting.self_containment.find(key)) {
+            continue;
+        }
+        hosting.self_containment.commit(key,
                                         {.self_contained = saved.self_contained,
                                          .text = file_table.intern_version(*header, saved.text),
                                          .disk = file_table.intern_version(*header, saved.disk)},

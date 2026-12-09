@@ -553,6 +553,45 @@ std::optional<std::string> CacheStore::find(llvm::StringRef ns,
     return aux ? state->aux_blob_path(*ns_state, key) : state->blob_path(*ns_state, key);
 }
 
+std::optional<std::string> CacheStore::adopt(llvm::StringRef ns, llvm::StringRef key, bool aux) {
+    assert(!state->read_only && "adopt on a read-only store");
+    std::lock_guard guard(state->mutex);
+    auto* ns_state = state->find_namespace(ns);
+    if(!ns_state || (aux && ns_state->config.aux_extension.empty())) {
+        return std::nullopt;
+    }
+    auto& entry = ns_state->entries[key];
+    if(entry.size == 0) {
+        auto path = state->blob_path(*ns_state, key);
+        auto status = fs::status(path);
+        if(!status || status->type != fs::FileType::Regular) {
+            ns_state->entries.erase(key);
+            return std::nullopt;
+        }
+        entry.size = status->size;
+        entry.atime = vfs::Stamp::of(*status).mtime_ns / 1'000'000;
+        if(auto saved = state->manifest_atimes.find(ns.str() + "/" + key.str());
+           saved != state->manifest_atimes.end()) {
+            entry.atime = saved->second;
+        }
+        ns_state->total_size += entry.size;
+    }
+    if(aux && entry.aux_size == 0) {
+        auto path = state->aux_blob_path(*ns_state, key);
+        auto status = fs::status(path);
+        auto primary = fs::status(state->blob_path(*ns_state, key));
+        if(status && primary && status->type == fs::FileType::Regular &&
+           vfs::Stamp::of(*status).mtime_ns >= vfs::Stamp::of(*primary).mtime_ns) {
+            entry.aux_size = status->size;
+            ns_state->total_size += entry.aux_size;
+        }
+    }
+    if(aux && entry.aux_size == 0) {
+        return std::nullopt;
+    }
+    return aux ? state->aux_blob_path(*ns_state, key) : state->blob_path(*ns_state, key);
+}
+
 std::optional<std::string> CacheStore::lookup_aux(llvm::StringRef ns, llvm::StringRef key) {
     std::lock_guard guard(state->mutex);
 

@@ -109,6 +109,42 @@ ZEST_CASE(WholeFileLoadsUnindexed) {
     ZEXPECT(whole->second.index_path.empty());
 }
 
+ZEST_CASE(MergeKeepsLocalEntries) {
+    TempDir tmp;
+    std::string records;
+    {
+        IndexerFixture f;
+        open_store(tmp, f.project);
+        for(auto key: {"shared", "writer"}) {
+            auto pending = f.project.precompiled_store->begin_store("pch", key);
+            ZASSERT(!fs::write_file(pending.tmp_path, "pch-bytes"));
+            ZASSERT(f.project.precompiled_store->commit(std::move(pending)));
+            auto& st = f.project.pchs[key];
+            st.blob = key;
+            st.path = std::string(key) + ".pch";
+            st.whole_file = true;
+        }
+        f.project.mark_precompiled_dirty();
+        f.save();
+        auto blob = f.project.database->read(index::BlobKind::PrecompiledRecords, "artifacts");
+        ZASSERT(bool(blob));
+        records = blob.buffer->getBuffer().str();
+    }
+
+    auto late_blob = tmp.path("precompiled/v1/pch/writer.pch");
+    ZASSERT(fs::exists(late_blob));
+    ZASSERT(fs::remove(late_blob).has_value());
+    IndexerFixture f;
+    open_store(tmp, f.project);
+    // The other writer commits after this store opened: the handover's load
+    // adopts that blob instead of dropping its record as a cache miss.
+    ZASSERT(!fs::write_file(late_blob, "pch-bytes"));
+    f.project.pchs["shared"].path = "local.pch";
+    f.project.load_precompiled_records(records, {.merge_precompiled = true});
+    ZEXPECT(f.project.pchs["shared"].path == "local.pch");
+    ZEXPECT(f.project.pchs.contains("writer"));
+}
+
 ZEST_CASE(LookedAgainNotRecorded) {
     // A PCH a save asked to look again for the files it did not find goes
     // unrecorded: a restart before its rebuild builds it again too.
@@ -292,14 +328,14 @@ ZEST_CASE(SelfContainmentRescored) {
 
     IndexerFixture f;
     open_store(tmp, f.project);
-    f.project.load_precompiled_records(records);
+    f.project.load_precompiled_records(records, {});
     auto alone = f.project.file_table.intern(Spelling::absolute(path));
     ZEXPECT(f.project.self_contained({alone, 1}, false) == true);
 
     records.replace(at, scoring.size(), R"("trials_scoring":0)");
     IndexerFixture older;
     open_store(tmp, older.project);
-    older.project.load_precompiled_records(records);
+    older.project.load_precompiled_records(records, {});
     alone = older.project.file_table.intern(Spelling::absolute(path));
     ZEXPECT(!older.project.self_contained({alone, 1}, false).has_value());
 }

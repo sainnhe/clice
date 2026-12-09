@@ -57,6 +57,32 @@ ZEST_CASE(ContextsBlobRoundTrip) {
     ZASSERT(!f.project.choices.dirty);
 }
 
+ZEST_CASE(HandoverKeepsLiveChoices) {
+    TempDir tmp;
+    tmp.touch("host.cpp", "#include \"h.h\"\n");
+    tmp.touch("h.h", "int x;\n");
+    {
+        IndexerFixture f;
+        open_store(tmp, f.project);
+        f.load();
+        auto host = f.project.file_table.intern(Spelling::absolute(tmp.path("host.cpp")));
+        auto header = f.project.file_table.intern(Spelling::absolute(tmp.path("h.h")));
+        ContextChoice choice{host, 1, "base"};
+        std::pair<Fid, const ContextChoice*> choices[] = {
+            {header, &choice}
+        };
+        f.project.save_choices(choices);
+        f.save();
+    }
+
+    IndexerFixture f;
+    open_store(tmp, f.project);
+    f.project.choices.bytes = "live";
+    index::IndexReport report;
+    ZEXPECT(f.project.load_saved(false, report, {.load_choices = false}));
+    ZEXPECT(f.project.choices.bytes == "live");
+}
+
 ZEST_CASE(CorruptSaveKeepsPending) {
     // A write that commits the context choices into a database it then
     // finds corrupt made nothing durable: the change stays pending until the

@@ -1,3 +1,18 @@
+["a restart takes the index over"."while waiting"]
+workspace_symbols = [
+    { name = "compute()", kind = "Function", at = "main.cpp │ int ⟦compute⟧() { return add(1, 2); }" },
+]
+
+["a restart takes the index over".refreshed]
+workspace_symbols = [
+    { name = "NewSymbol", kind = "Struct", at = "a.h │ struct ⟦NewSymbol⟧ {};" },
+]
+
+["a restart takes the index over"."after handover"]
+workspace_symbols = [
+    { name = "NewSymbol", kind = "Struct", at = "a.h │ struct ⟦NewSymbol⟧ {};" },
+]
+
 ["a restart takes the index over"."$ clice index"]
 stdout = "Indexed through the running clice server (pid #)."
 exit = 0

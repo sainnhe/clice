@@ -108,10 +108,19 @@ public:
         dirty = false;
     }
 
+    /// Forget the previous database's record before reading another one's,
+    /// without deciding for it whether the live members need a save.
+    void reset() {
+        read_blob.reset();
+        unparsed = false;
+        persisted_bytes.clear();
+    }
+
     /// The database holding the persisted record is gone: the next save
     /// writes it into its replacement.
     void forget_persisted() {
         read_blob.reset();
+        unparsed = false;
         persisted_bytes.clear();
         dirty = true;
     }

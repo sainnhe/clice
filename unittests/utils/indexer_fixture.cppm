@@ -103,7 +103,7 @@ struct IndexerFixture {
         }
         index::IndexReport report;
         bool decoded =
-            project.load_saved(project.database && !project.database->read_only(), report);
+            project.load_saved(project.database && !project.database->read_only(), report, {});
         project.take_report(report);
         return decoded;
     }

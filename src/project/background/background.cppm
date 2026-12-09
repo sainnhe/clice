@@ -201,6 +201,17 @@ public:
         entries.erase(id);
     }
 
+    /// Forget every pending reindex before a new index snapshot is loaded.
+    /// Sequence numbers stay monotonic.
+    void clear() {
+        entries.clear();
+        order.clear();
+        position = 0;
+        pass_end = 0;
+        queued_files.clear();
+        moved_files.clear();
+    }
+
 private:
     friend struct testing::IndexerFixture;
 
@@ -331,6 +342,19 @@ public:
     /// Cancel background indexing and wait for all its tasks to finish; no
     /// pass starts again.
     async::task<> stop();
+
+    /// Drop work booked from an old read-only snapshot before the writer's
+    /// index is loaded. Valid only before start().
+    void clear_pending() {
+        assert(state == State::Off && "a running background index keeps its queue");
+        reindexes.clear();
+        for(auto& [file, waits]: attempt_waits) {
+            for(auto& wait: waits) {
+                wait.event->set();
+            }
+        }
+        attempt_waits.clear();
+    }
 
     /// Book a reindex of the file. A file booked twice keeps a single queue
     /// entry; its reason is upgraded to ContentChanged if either booking

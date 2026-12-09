@@ -329,12 +329,14 @@ ZEST_CASE(WriterHandoverSavesCurrentScans) {
     age_file(tmp.path("util.h"));
 
     ProjectSession first(root, Project::OpenOptions::Cache::Write);
+    first.save();
     tmp.touch("util.h", "inline int util() { return 1; }\n");
     age_file(tmp.path("util.h"));
     ProjectSession second(root, Project::OpenOptions::Cache::Write);
     ZASSERT(second.project.index_waits);
-    ZASSERT(second.project.database == nullptr);
-    ZEXPECT(second.opened.scan.scan_cache_hits == 0);
+    ZASSERT(second.project.database != nullptr);
+    ZEXPECT(second.project.database->read_only());
+    ZEXPECT(second.opened.scan.scan_cache_hits == 1);
     first.close();
 
     auto lock = index::WriterLock::acquire(second.project.settings.cache_dir);
@@ -348,6 +350,94 @@ ZEST_CASE(WriterHandoverSavesCurrentScans) {
 
     ProjectSession third(root, Project::OpenOptions::Cache::Write);
     ZEXPECT(third.opened.scan.scan_cache_hits == 2);
+}
+
+ZEST_CASE(WriterHandoverLoadsNewerScans) {
+    TempDir tmp;
+    CanonicalPath root{Spelling::absolute(tmp.root)};
+    tmp.touch("main.cpp", "#include \"util.h\"\n");
+    tmp.touch("util.h", "inline int util() { return 0; }\n");
+    tmp.touch("compile_commands.json",
+              build_cdb_json({
+                  {tmp.root, tmp.path("main.cpp"), {}}
+    }));
+    age_file(tmp.path("main.cpp"));
+    age_file(tmp.path("util.h"));
+
+    ProjectSession first(root, Project::OpenOptions::Cache::Write);
+    first.save();
+    ProjectSession second(root, Project::OpenOptions::Cache::Write);
+    ZASSERT(second.project.index_waits);
+    ZEXPECT(second.opened.scan.scan_cache_hits == 2);
+
+    tmp.touch("util.h", "#include \"new.h\"\ninline int util() { return 1; }\n");
+    tmp.touch("new.h", "inline int fresh() { return 2; }\n");
+    age_file(tmp.path("util.h"));
+    age_file(tmp.path("new.h"));
+    first.project.rebuild_dependency_graph();
+    first.save();
+    auto util = first.fid(tmp.path("util.h"));
+    auto expected = first.project.saved_quick_scans.find(util)->content_hash;
+    first.close();
+
+    auto lock = index::WriterLock::acquire(second.project.settings.cache_dir);
+    ZASSERT(lock.has_value());
+    Project::Opened opened;
+    second.project.open_index(std::move(*lock), opened);
+    ZEXPECT(opened.unwritable.empty());
+    auto actual = second.project.saved_quick_scans.find(second.fid(tmp.path("util.h")));
+    ZASSERT(actual != nullptr);
+    ZEXPECT(actual->content_hash == expected);
+    second.save();
+    second.close();
+
+    ProjectSession third(root, Project::OpenOptions::Cache::Write);
+    ZEXPECT(third.opened.scan.scan_cache_hits == 3);
+}
+
+ZEST_CASE(WriterHandoverPrefersNewerPersistedScan) {
+    TempDir tmp;
+    CanonicalPath root{Spelling::absolute(tmp.root)};
+    tmp.touch("main.cpp", "#include \"util.h\"\n");
+    tmp.touch("util.h", "inline int util() { return 0; }\n");
+    tmp.touch("new.h", "inline int fresh() { return 2; }\n");
+    tmp.touch("compile_commands.json",
+              build_cdb_json({
+                  {tmp.root, tmp.path("main.cpp"), {}}
+    }));
+    age_file(tmp.path("main.cpp"));
+    age_file(tmp.path("util.h"));
+    age_file(tmp.path("new.h"));
+
+    ProjectSession first(root, Project::OpenOptions::Cache::Write);
+    first.save();
+    ProjectSession second(root, Project::OpenOptions::Cache::Write);
+    ZASSERT(second.project.index_waits);
+
+    tmp.touch("util.h", "#include \"new.h\"\ninline int util() { return 1; }\n");
+    age_file(tmp.path("util.h"));
+    second.project.rebuild_dependency_graph();
+    tmp.touch("util.h", "#include \"new.h\"\ninline int util() { return 2; }\n");
+    age_file(tmp.path("util.h"));
+    first.project.rebuild_dependency_graph();
+    first.save();
+    auto util = first.fid(tmp.path("util.h"));
+    auto expected = first.project.saved_quick_scans.find(util)->content_hash;
+    first.close();
+
+    auto lock = index::WriterLock::acquire(second.project.settings.cache_dir);
+    ZASSERT(lock.has_value());
+    Project::Opened opened;
+    second.project.open_index(std::move(*lock), opened);
+    ZEXPECT(opened.unwritable.empty());
+    auto actual = second.project.saved_quick_scans.find(second.fid(tmp.path("util.h")));
+    ZASSERT(actual != nullptr);
+    ZEXPECT(actual->content_hash == expected);
+    second.save();
+    second.close();
+
+    ProjectSession third(root, Project::OpenOptions::Cache::Write);
+    ZEXPECT(third.opened.scan.scan_cache_hits == 3);
 }
 
 ZEST_CASE(FailedSaveRetriesNewestScans) {

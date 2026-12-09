@@ -410,7 +410,7 @@ inline std::string start_batch(BatchRun& run,
 inline async::task<std::string> writes_index(Project& project, Project::Opened& opened) {
     auto& cache_dir = project.settings.cache_dir;
     if(project.index_waits) {
-        auto lock = co_await project.wait_for_writer();
+        auto lock = co_await project.wait_for_writer({});
         if(!lock) {
             co_return index::held_writer_message({.state = index::WriterStatus::State::Held,
                                                   .holder = index::WriterLock::holder(cache_dir)},

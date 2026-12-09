@@ -301,6 +301,10 @@ public:
     /// dropped from its database at its next save.
     void load_choices(ServedProject& project);
 
+    /// Serialize the choices `project` holds into its database's bytes,
+    /// for the next save.
+    void save_choices(ServedProject& project);
+
     /// Check again whether the file's choice holds in its project: as an
     /// open document is adopted there, and as the project's build or include
     /// graph changes. True when that flipped.
@@ -539,10 +543,6 @@ private:
     void end_session(Document& document);
 
     // contexts.cpp
-
-    /// Serialize the choices `project` holds into its database's bytes,
-    /// for the next save.
-    void save_choices(ServedProject& project);
 
     /// `project` stopped serving: its choices leave the table, saved in its
     /// database as they are.

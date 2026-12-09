@@ -28,8 +28,10 @@ std::optional<QuickScanRecord> decode_quick_scan(llvm::StringRef bytes);
 /// prove the bytes unchanged, it is not a fresh disk observation.
 class SavedQuickScans {
 public:
-    /// Merge the database's records. Newer in-memory records win.
-    void load(Project& project);
+    /// Merge the database's records. Newer in-memory records win. When
+    /// `replace_restored` is set, their stamp/hash pairs replace an earlier
+    /// database's pairs that have not been observed yet.
+    void load(Project& project, bool replace_restored = false);
 
     /// Record a reliable raw scan.
     void record(Project& project,
@@ -49,6 +51,10 @@ public:
     /// A replacement database starts with no persisted state: save every
     /// current record into it instead of loading the discarded one again.
     void forget_persisted();
+
+    /// Replace the persisted records with another database's. Scans observed
+    /// since the old read-only snapshot stay only when they are newer.
+    void reload(Project& project);
 
     bool has_unsaved_state(const Project& project) const;
     const QuickScanRecord* find(Fid fid) const;

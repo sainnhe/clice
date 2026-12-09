@@ -174,8 +174,10 @@ struct GateParams {
 /// compilation database; "diskChange", the disk loop's looks found files
 /// changed; "checkpoint", a checkpoint committed index shards;
 /// "compilersAnswered", the sources loop found a compiler that could not be
-/// asked answer (see LoopEvent). The reply is a hold id: clice/internal/held announces the
-/// event.
+/// asked answer; "writerReady", the project reloaded its writer's index and
+/// started writer services; "indexRefreshed", a read-only project advanced
+/// to a newer committed snapshot (see LoopEvent). The reply is a hold id:
+/// clice/internal/held announces the event.
 struct WatchParams {
     std::string event;
 };

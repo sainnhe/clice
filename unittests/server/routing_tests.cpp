@@ -164,6 +164,8 @@ ZEST_CASE(WaitsForIndex) {
     auto session = open(false);
     auto file = session->path_id;
     list_unit(project.cdb, focus);
+    project.background_index.start();
+    project.background_index.pause();
     ZASSERT(project.background_index.enqueue(file, ReindexReason::ContentChanged));
     ZEXPECT(route(session) == Route::Empty);
 

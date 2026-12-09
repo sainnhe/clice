@@ -1060,7 +1060,9 @@ export class Serve extends Client {
 
     /// Wait until the server has no work left (clice/internal/sync), after a
     /// look at the disk with `poll`; work still pending at its deadline
-    /// fails the step with that work.
+    /// fails the step with that work. A project waiting for another writer
+    /// counts as indexing work, so tests waiting for a handover use
+    /// `watch("writerReady")` instead.
     sync(options: { poll?: boolean } = {}): Promise<SyncState> {
         return this.ask(options.poll === true ? "sync after a poll" : "sync", async (client) => {
             const result = await client.sync(options);
@@ -1151,8 +1153,9 @@ export class Serve extends Client {
     /// Watch for the next `event` of the server's background loops, which
     /// no request of the test's starts (clice/internal/watch): a database
     /// change the database loop applied, files the disk loop found
-    /// changed, a checkpoint that committed index shards. Resolves once
-    /// placed; `reached` resolves at the event.
+    /// changed, a checkpoint that committed index shards, a finished writer
+    /// handover, or a read-only snapshot that advanced. Resolves once placed;
+    /// `reached` resolves at the event.
     async watch(event: LoopEvent): Promise<Watch> {
         const id = await this.ask(
             `watch for ${event}`,

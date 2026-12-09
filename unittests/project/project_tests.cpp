@@ -126,9 +126,8 @@ ZEST_CASE(WriterThenReader) {
 }
 
 ZEST_CASE(SecondWriterWaits) {
-    // A writer finding the lock held leaves its index closed, taking no
-    // build's entries, until the lock comes free: then it opens it as the
-    // writer.
+    // A writer finding the lock held serves the current index read-only
+    // until the lock comes free: then it replaces that snapshot as writer.
     open(project, {.cache = Project::OpenOptions::Cache::Write});
     ZASSERT(project.writer_lock.has_value());
 
@@ -136,7 +135,9 @@ ZEST_CASE(SecondWriterWaits) {
     Project second{second_files};
     open(second, {.cache = Project::OpenOptions::Cache::Write});
     ZEXPECT(second.index_waits);
-    ZEXPECT(second.database == nullptr);
+    ZASSERT(second.database != nullptr);
+    ZEXPECT(second.database->read_only());
+    ZEXPECT(!second.writer_lock.has_value());
 
     project.database.reset();
     project.writer_lock.reset();
@@ -149,6 +150,39 @@ ZEST_CASE(SecondWriterWaits) {
     ZASSERT(second.database != nullptr);
     ZEXPECT(!second.database->read_only());
     ZEXPECT(second.writer_lock.has_value());
+}
+
+ZEST_CASE(WriterHandoverFailureIsReported) {
+    TempDir elsewhere;
+    auto shared = elsewhere.path("cache");
+    auto open_shared = [&](Project& into) {
+        auto loaded = load_settings(root);
+        ZASSERT(!loaded.broken());
+        into.root = root;
+        into.settings = std::move(loaded.settings);
+        into.settings.cache_dir = shared;
+        return into.open(
+            {.configuration = loaded.configuration, .cache = Project::OpenOptions::Cache::Write});
+    };
+    open_shared(project);
+    FileTable second_files;
+    Project second{second_files};
+    open_shared(second);
+    ZASSERT(second.index_waits);
+    TempDir other_root;
+    ZASSERT(
+        !fs::write_file(path::join(second.settings.cache_dir, "owner"), other_root.root + "\n"));
+
+    project.database.reset();
+    project.writer_lock.reset();
+    auto lock = index::WriterLock::acquire(second.settings.cache_dir);
+    ZASSERT(lock.has_value());
+    Project::Opened opened;
+    second.open_index(std::move(*lock), opened);
+    ZEXPECT(!opened.unwritable.empty());
+    ZEXPECT(!second.index_waits);
+    ZEXPECT(second.database == nullptr);
+    ZEXPECT(!second.writer_lock.has_value());
 }
 
 };  // ZEST_SUITE(ProjectOpen)

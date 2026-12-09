@@ -479,6 +479,8 @@ ZEST_CASE(RestorePairIsNotObservation) {
 
     f.disk.restore_pair(fid, stamp, 22);
     ZEXPECT(f.disk.restored_hash(fid, stamp).value() == 11);
+    f.disk.reload_pair(fid, stamp, 22);
+    ZEXPECT(f.disk.restored_hash(fid, stamp).value() == 22);
     auto moved = stamp;
     moved.size += 1;
     ZEXPECT(!f.disk.restored_hash(fid, moved));

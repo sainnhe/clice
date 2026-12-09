@@ -275,33 +275,28 @@ void ServedProject::open() {
         // Rules keeping every unit out of the background index leave the
         // index as saved: no indexer refreshes what it withholds.
         project.freshness.options.withhold = project.rules.indexes_any();
-        bg_tasks.spawn(checkpoint_task());
         commands_missing =
             ranges::none_of(opened.members, [&](Fid member) { return project.declared(member); }) &&
             !project.rules.declares_sources() && !project.found_unreadable_database();
         // What the load read the databases and the saved index with.
         server.return_freed_memory();
         if(project.index_waits) {
-            // The documents wait for their compiles until the index is this
-            // project's, or another process keeps it.
-            loaded.reset();
             bg_tasks.spawn(open_index_task());
-            return;
+            bg_tasks.spawn(refresh_index_task());
         }
     }
     serve();
 }
 
 void ServedProject::serve() {
-    started = true;
+    if(std::exchange(started, true)) {
+        return;
+    }
     if(broken()) {
         loaded.set();
         return;
     }
-    if(project.database && !project.database->read_only()) {
-        start_control_listener();
-    }
-    project.background_index.start({.skipped_diagnostics = !project.rules.parses_every_body()});
+    start_writer_services();
     server.load_choices(*this);
 
     // Documents adopted before the project started — held while its root's
@@ -318,8 +313,6 @@ void ServedProject::serve() {
         schedule_metadata_flush();
     }
     for(auto& [path_id, document]: documents) {
-        project.background_index.index_related_first(path_id);
-        book_skipped_diagnostics(path_id, true);
         decide_compiling(path_id);
     }
     loaded.set();
@@ -342,28 +335,79 @@ void ServedProject::serve() {
     }
 }
 
+void ServedProject::start_writer_services() {
+    if(writer_services_started || broken()) {
+        return;
+    }
+    bool can_index = project.root.empty() || (project.database && !project.database->read_only());
+    if(!can_index) {
+        return;
+    }
+    writer_services_started = true;
+    if(!project.root.empty()) {
+        start_control_listener();
+        bg_tasks.spawn(checkpoint_task());
+    }
+    project.background_index.start({.skipped_diagnostics = !project.rules.parses_every_body()});
+    for(auto& [path_id, document]: documents) {
+        project.background_index.index_related_first(path_id);
+        book_skipped_diagnostics(path_id, true);
+    }
+    schedule_metadata_flush();
+}
+
 async::task<> ServedProject::open_index_task() {
-    auto lock = co_await project.wait_for_writer();
+    auto lock = co_await project.wait_for_writer({.indefinitely = true});
     if(!lock) {
         project.index_waits = false;
-        cache_unusable = true;
-        auto holder = index::WriterLock::holder(project.settings.cache_dir);
-        LOG_GUIDANCE(
-            "Another clice process{} keeps the index in {}: nothing under {} is served until it "
-            "lets go and clice restarts",
-            holder.empty() ? "" : std::format(" ({})", holder),
-            std::string_view(project.settings.cache_dir),
-            project.file_table.display(project.root));
-    } else {
-        Project::Opened opened;
-        auto commands = project.open_index(std::move(*lock), opened);
-        if(opened.unwritable.empty()) {
-            follow({.commands = std::move(commands)});
-        } else {
-            refuse_cache(opened.unwritable);
-        }
+        refuse_cache(project.writer_lock_error());
+        co_return;
     }
-    serve();
+    project.look_at_index();
+    server.apply_disk_changes();
+    Project::Opened opened;
+    auto commands = project.open_index(std::move(*lock), opened);
+    if(!opened.unwritable.empty()) {
+        refuse_cache(opened.unwritable);
+        co_return;
+    }
+    for(auto& [path_id, document]: documents) {
+        merge_again(path_id);
+    }
+    follow({.commands = std::move(commands)});
+    for(auto& [path_id, document]: documents) {
+        decide_compiling(path_id);
+    }
+    server.save_choices(*this);
+    start_writer_services();
+    if(auto* client = server.client) {
+        client->refresh();
+    }
+    server.hooks.happened(LoopEvent::WriterReady);
+}
+
+async::task<> ServedProject::refresh_index_task() {
+    while(project.index_waits) {
+        // Time is the feature: follow the writer without pinning old LMDB pages.
+        co_await async::sleep(chrono::seconds(1));
+        if(!project.index_waits) {
+            continue;
+        }
+        auto affected = project.refresh_index(open_files());
+        if(!affected) {
+            continue;
+        }
+        follow(*affected);
+        // The refreshed index already describes the disk those changes built.
+        project.background_index.clear_pending();
+        for(auto& [path_id, document]: documents) {
+            merge_again(path_id);
+        }
+        if(auto* client = server.client) {
+            client->refresh();
+        }
+        server.hooks.happened(LoopEvent::IndexRefreshed);
+    }
 }
 
 void ServedProject::refuse_cache(llvm::StringRef why) {
@@ -483,8 +527,10 @@ void ServedProject::adopt(Fid path_id) {
         schedule_metadata_flush();
     }
     server.recheck_choice(path_id);
-    project.background_index.index_related_first(path_id);
-    book_skipped_diagnostics(path_id, true);
+    if(project.background_index.started()) {
+        project.background_index.index_related_first(path_id);
+        book_skipped_diagnostics(path_id, true);
+    }
     decide_compiling(path_id);
 }
 
@@ -498,8 +544,12 @@ void ServedProject::decide_compiling(Fid path_id) {
     if(auto* shard = project.index.shard(path_id)) {
         // A buffer that already diverges from the indexed content (a
         // restored unsaved file) can never be served read-only: it compiles
-        // now instead of answering empty until the first edit.
-        if(!shard->matches_content(*session.source)) {
+        // now instead of answering empty until the first edit. While the
+        // background index is off, a content-stale shard cannot arrive soon
+        // either and needs the same fallback.
+        if(!shard->matches_content(*session.source) ||
+           (!background.started() &&
+            background.queue().pending_reason(path_id) == ReindexReason::ContentChanged)) {
             start_compiling(path_id);
         }
         return;
@@ -573,7 +623,8 @@ void ServedProject::record_saved(Fid path_id) {
 }
 
 void ServedProject::schedule_metadata_flush() {
-    if(metadata_flush_scheduled || server.shutting_down() || project.root.empty()) {
+    if(metadata_flush_scheduled || server.shutting_down() || project.root.empty() ||
+       project.index_waits) {
         return;
     }
     metadata_flush_scheduled = true;

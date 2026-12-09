@@ -180,6 +180,10 @@ public:
     /// Remember a persisted stamp/hash pair without creating an observation.
     void restore_pair(Fid fid, const Stamp& stamp, std::uint64_t hash);
 
+    /// Replace an earlier restored pair when another database's saved state
+    /// is loaded, still without creating an observation.
+    void reload_pair(Fid fid, const Stamp& stamp, std::uint64_t hash);
+
     /// The restored hash at exactly this stamp; null once this session has
     /// observed the file.
     std::optional<std::uint64_t> restored_hash(Fid fid, const Stamp& stamp) const;

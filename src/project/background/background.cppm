@@ -156,6 +156,14 @@ public:
         return it != entries.end() && it->second.pending.has_value();
     }
 
+    std::optional<ReindexKind> pending_kind(Fid id) const {
+        auto it = entries.find(id);
+        if(it == entries.end() || !it->second.pending) {
+            return std::nullopt;
+        }
+        return it->second.pending->kind;
+    }
+
     /// Latest sequence number recorded for `id` (pending or in flight), for
     /// waiters binding to the current attempt.
     std::optional<std::uint64_t> latest_seq(Fid id) const {
@@ -200,6 +208,17 @@ public:
     /// unconsumed physical position in `order` stays as a tombstone until
     /// reused or compacted so a recreate never appends a duplicate place.
     void clear(Fid id);
+
+    /// Forget every pending reindex before a new index snapshot is loaded.
+    /// Sequence numbers stay monotonic.
+    void clear() {
+        entries.clear();
+        order.clear();
+        position = 0;
+        pass_end = 0;
+        queued_files.clear();
+        moved_files.clear();
+    }
 
 private:
     friend struct testing::IndexerFixture;
@@ -332,6 +351,19 @@ public:
     /// Cancel background indexing and wait for all its tasks to finish; no
     /// pass starts again.
     async::task<> stop();
+
+    /// Drop work booked from an old read-only snapshot before the writer's
+    /// index is loaded. Valid only before start().
+    void clear_pending() {
+        assert(state == State::Off && "a running background index keeps its queue");
+        reindexes.clear();
+        for(auto& [file, waits]: attempt_waits) {
+            for(auto& wait: waits) {
+                wait.event->set();
+            }
+        }
+        attempt_waits.clear();
+    }
 
     /// Book a reindex of the file. A file booked twice keeps a single queue
     /// entry; `Rebuild` dominates `Check` and `diagnostics` combines with OR.

@@ -73,7 +73,7 @@ async::task<Route> ServedProject::pick_route(const Ticket& ticket,
         if(compiled) {
             co_return Route::AST;
         }
-        if(options.waits_for_index && !waited) {
+        if(options.waits_for_index && !waited && project.background_index.started()) {
             waited = true;
             auto started = chrono::steady_clock::now();
             co_await project.background_index.await_attempt(session.path_id);

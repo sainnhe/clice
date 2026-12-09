@@ -175,7 +175,9 @@ struct GateParams {
 /// changed; "checkpoint", a checkpoint committed index shards;
 /// "compilersAnswered", the sources loop found a compiler that could not be
 /// asked answer; "writerPromoted", a server waiting on the index writer lock
-/// promoted to writer (see LoopEvent). The reply is a hold id:
+/// promoted to writer; "writerReady", its writer services started;
+/// "indexRefreshed", a read-only project advanced to a newer committed
+/// snapshot (see LoopEvent). The reply is a hold id:
 /// clice/internal/held announces the event.
 struct WatchParams {
     std::string event;

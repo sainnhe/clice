@@ -319,6 +319,10 @@ public:
     /// removals).
     void reload_choices(ServedProject& project);
 
+    /// Serialize the choices `project` holds into its database's bytes,
+    /// for the next save.
+    void save_choices(ServedProject& project);
+
     /// `project` stopped serving: its choices leave the table, saved in its
     /// database as they are.
     void forget_choices(ServedProject& project);
@@ -569,10 +573,6 @@ private:
                             bool invalidate);
 
     // contexts.cpp
-
-    /// Serialize the choices `project` holds into its database's bytes,
-    /// for the next save.
-    void save_choices(ServedProject& project);
 
     /// The generation of the context listings: it advances whenever a
     /// project's context epoch does or the projects served change.

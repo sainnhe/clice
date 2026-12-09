@@ -62,6 +62,14 @@ std::string scanner_identity() {
     return std::format("{}|{}|{}", version, commit, clang::getClangFullVersion());
 }
 
+bool same_or_newer(const QuickScanRecord& lhs, const QuickScanRecord& rhs) {
+    if(lhs.content_hash == rhs.content_hash) {
+        return true;
+    }
+    return std::tie(lhs.stamp.mtime_ns, lhs.stamp.ctime_ns) >=
+           std::tie(rhs.stamp.mtime_ns, rhs.stamp.ctime_ns);
+}
+
 }  // namespace
 
 std::vector<std::byte> encode_quick_scan_header() {
@@ -154,7 +162,7 @@ std::optional<QuickScanRecord> decode_quick_scan(llvm::StringRef bytes) {
     };
 }
 
-void SavedQuickScans::load(Project& project) {
+void SavedQuickScans::load(Project& project, bool replace_restored) {
     auto* db = project.database.get();
     if(!db) {
         return;
@@ -195,7 +203,11 @@ void SavedQuickScans::load(Project& project) {
         auto hash = decoded->content_hash;
         auto it = current.try_emplace(fid, std::move(*decoded)).first;
         project.dep_graph.quick_scans.results.try_emplace({fid, hash}, it->second.scan);
-        project.file_table.disk.restore_pair(fid, it->second.stamp, hash);
+        if(replace_restored) {
+            project.file_table.disk.reload_pair(fid, it->second.stamp, hash);
+        } else {
+            project.file_table.disk.restore_pair(fid, it->second.stamp, hash);
+        }
         restored += 1;
         return true;
     });
@@ -221,7 +233,7 @@ void SavedQuickScans::record(Project& project,
         .scan = std::move(scan),
     };
     current[fid] = record;
-    if(project.database && project.database->read_only()) {
+    if(!project.index_waits && project.database && project.database->read_only()) {
         return;
     }
     changed[fid] = std::move(record);
@@ -303,6 +315,31 @@ void SavedQuickScans::forget_persisted() {
     written_removals.clear();
     header_changed = true;
     header_written = false;
+}
+
+void SavedQuickScans::reload(Project& project) {
+    auto local = std::move(changed);
+    current.clear();
+    changed.clear();
+    written.clear();
+    removals.clear();
+    written_removals.clear();
+    header_changed = true;
+    header_written = false;
+    load(project, /*replace_restored=*/true);
+    for(auto& [fid, saved]: local) {
+        if(auto* persisted = find(fid); persisted && same_or_newer(*persisted, saved)) {
+            continue;
+        }
+        DiskObservation observation{
+            .stamp = saved.stamp,
+            .hash = saved.content_hash,
+            .paired = true,
+            .reliable = true,
+        };
+        record(project, fid, observation, saved.scan);
+        project.file_table.disk.reload_pair(fid, saved.stamp, saved.content_hash);
+    }
 }
 
 bool SavedQuickScans::writable(const Project& project) const {

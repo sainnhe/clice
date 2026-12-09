@@ -848,16 +848,21 @@ private:
     /// (readers holding the old shared_ptr are unaffected).
     void update_latest(Fid path_id, llvm::function_ref<void(DocumentCompile&)> edit);
 
-    /// Open the project (Project::open), then serve it — once its index is
-    /// this project's (open_index_task) when another process holds the
-    /// writer lock. A broken project starts nothing.
+    /// Open the project (Project::open), then serve it. When another process
+    /// holds the writer lock, the read-only index serves while open_index_task
+    /// waits to take it over. A broken project starts nothing.
     void open();
 
-    /// Queue what the opened project's index lacks, load the context
-    /// choices it saved, and start its store-lifetime services; then watch
-    /// its databases and files. Documents adopted before have it decided
-    /// now whether they compile.
+    /// Start common services once. A read-only project compiles documents
+    /// that have no shard, but does not start a second background index.
     void serve();
+
+    /// Start the control listener, background index and checkpoint once the
+    /// index database is writable. Idempotent.
+    void start_writer_services();
+
+    /// Follow the other writer's committed snapshots while the lock is held.
+    async::task<> refresh_index_task();
 
     /// open() opened the project from disk and watches its build: never
     /// the rootless project, nor a broken one, nor before it starts.
@@ -870,11 +875,6 @@ private:
     /// indexed first in the background when nothing can serve it. A compiled
     /// document needs no decision — builds are pull-driven.
     void decide_compiling(Fid path_id);
-
-    /// Start the services that require the cache directory's writer lock:
-    /// the control listener, background indexing, periodic checkpoints, and
-    /// any pending metadata flush.
-    void start_writer_services();
 
     /// Re-evaluate open documents after the persisted index snapshot changed
     /// (read-only refresh, snapshot discard, or promotion to writer): fall
@@ -891,8 +891,8 @@ private:
 
     /// Schedule a save carrying dirty precompiled records or context choices; no-op
     /// when one is already scheduled, the server is shutting down (the
-    /// final shutdown save covers it) or the project is the rootless one,
-    /// which saves nothing.
+    /// final shutdown save covers it), the index is read-only while another
+    /// writer holds its lock, or the project is the rootless one.
     void schedule_metadata_flush();
 
     async::task<> metadata_flush_task();
@@ -900,9 +900,9 @@ private:
     /// The periodic Project::checkpoint().
     async::task<> checkpoint_task();
 
-    /// What open() leaves while another process holds the writer lock: wait
-    /// briefly for the lock (Project::wait_for_writer) for fast restart
-    /// handover; if still held, open in degraded read-only mode.
+    /// Wait briefly for another process's writer lock, then serve the
+    /// read-only snapshot with a process-private precompiled store. Poll for
+    /// the lock and promote to full writer services once it comes free.
     async::task<> open_index_task();
 
     /// Promote a read-only served project to full writer once `lock` is
@@ -1047,6 +1047,10 @@ private:
 
     /// Lifecycle readiness of the project's cache/precompiled stores.
     Readiness readiness = Readiness::Ready;
+
+    /// The control listener, background index and checkpoint run, once the
+    /// index is writable.
+    bool writer_services_started = false;
 
     /// start() found nothing to open the project for: no database and no
     /// document.

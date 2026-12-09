@@ -78,3 +78,19 @@ errors = [
         code = "err_undeclared_var_use",
     },
 ]
+
+["a second window serves read-only".index]
+workspace_symbols = [
+    { name = "main()", kind = "Function", at = "main.cpp │ int ⟦main⟧() {" },
+]
+
+["a second window serves read-only".diagnostics]
+errors = [
+    {
+        at = "return s.⟦x⟧;",
+        severity = "error",
+        message = "no member named 'x' in 'Shared'",
+        source = "clang",
+        code = "err_no_member",
+    },
+]

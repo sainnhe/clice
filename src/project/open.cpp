@@ -213,10 +213,6 @@ std::string open_writer(Project& project, index::WriterLock lock) {
     }
     project.database = std::move(*database);
     project.writer_lock = std::move(lock);
-    project.saved_quick_scans.load(project);
-    if(project.saved_quick_scans.has_unsaved_state(project)) {
-        project.on_metadata_changed.emit();
-    }
     return {};
 }
 
@@ -395,17 +391,11 @@ void open_store(Project& project, const Project::OpenOptions& options, Project::
     }
 
     auto& key = project.database_key;
-    if(options.cache != Cache::Write) {
-        // Only a run loading the build's members, or building into the store,
-        // compiles them; opening their store scans all of it, which a run
-        // reading the index alone does not pay for.
-        if((options.load == Project::OpenOptions::Load::Members || options.cache == Cache::Build) &&
-           !open_precompiled_store(project, read_only, opened)) {
-            return;
-        }
+    auto open_reader = [&] {
         // No writer lock: a concurrent server or index run keeps owning it,
         // while the persisted versions and precompiled records still seed this
-        // run. What it changes stays in memory and exits with it.
+        // run. A reader exits with its changes in memory; a writer waiting for
+        // the lock carries them into open_index().
         auto database = index::open_database(*project.store, key, /*read_only=*/true);
         if(database) {
             project.database = std::move(*database);
@@ -427,16 +417,25 @@ void open_store(Project& project, const Project::OpenOptions& options, Project::
             return;
         }
         opened.unreadable = std::move(database.error());
+    };
+    if(options.cache != Cache::Write) {
+        // Only a run loading the build's members, or building into the store,
+        // compiles them; opening their store scans all of it, which a run
+        // reading the index alone does not pay for.
+        if((options.load == Project::OpenOptions::Load::Members || options.cache == Cache::Build) &&
+           !open_precompiled_store(project, read_only, opened)) {
+            return;
+        }
+        open_reader();
         return;
     }
     auto lock = index::WriterLock::acquire(cache_dir);
     if(!lock) {
         if(lock.error() == index::WriterLock::Refused::Held) {
             project.index_waits = true;
+            open_reader();
         } else {
-            opened.unwritable = std::format("Cannot open the index writer lock under {}; {}",
-                                            std::string_view(cache_dir),
-                                            writable_cache_dir);
+            opened.unwritable = project.writer_lock_error();
         }
         return;
     }
@@ -450,6 +449,23 @@ void open_store(Project& project, const Project::OpenOptions& options, Project::
         return;
     }
     opened.unwritable = open_writer(project, std::move(*lock));
+    if(opened.unwritable.empty()) {
+        project.saved_quick_scans.load(project);
+        if(project.saved_quick_scans.has_unsaved_state(project)) {
+            project.on_metadata_changed.emit();
+        }
+    }
+}
+
+std::string header_bytes(index::BlobDatabase& database) {
+    auto header = database.read(index::BlobKind::Header, "header");
+    return header ? header.buffer->getBuffer().str() : std::string();
+}
+
+void look_at_indexed_files(Project& project) {
+    llvm::SmallVector<Fid> files;
+    project.index.for_each_indexed_file([&](Fid file, std::uint64_t) { files.push_back(file); });
+    project.file_table.disk.look(files);
 }
 
 /// Load the saved state — the index, the precompiled records, the context
@@ -457,11 +473,15 @@ void open_store(Project& project, const Project::OpenOptions& options, Project::
 /// units deleted while no run wrote the index missing; why a run that
 /// `reads` the index cannot, or why its writer has no database, in
 /// `opened`.
-void load_saved_state(Project& project, bool reconcile, bool reads, Project::Opened& opened) {
+void load_saved_state(Project& project,
+                      bool reconcile,
+                      bool reads,
+                      Project::Opened& opened,
+                      Project::SavedStateOptions options = {}) {
     auto& cache_dir = project.settings.cache_dir;
     index::IndexReport report;
-    bool decoded = project.load_saved(reconcile, report);
-    project.take_report(report);
+    bool decoded = project.load_saved(reconcile, report, options);
+    project.take_report(report, reads ? ReindexKind::Check : ReindexKind::Rebuild);
     // A reader takes no fresh database for one it cannot read.
     if(!decoded && project.database && project.database->read_only()) {
         opened.unreadable = unreadable_index(index::LoadResult::Undecodable, cache_dir);
@@ -490,6 +510,12 @@ std::string Project::damaged_index_error() const {
         "the index database at {} is damaged (the log above says where); delete that "
         "directory and run `clice index` to rebuild it",
         index::database_directory(*store, database_key));
+}
+
+std::string Project::writer_lock_error() const {
+    return std::format("Cannot open the index writer lock under {}; {}",
+                       std::string_view(settings.cache_dir),
+                       writable_cache_dir);
 }
 
 void Project::use_configuration(llvm::StringRef configuration) {
@@ -542,7 +568,7 @@ Project::Opened Project::open(const OpenOptions& options) {
         // A run reading the index alone binds its tables in place, fetched
         // on first use; with the build, the saved state is read as the
         // writer reads it.
-        bool reads = options.cache != Cache::Write;
+        bool reads = database->read_only();
         if(reads && options.load != Load::Members) {
             opened.unreadable = unreadable_index(index.open(*database), settings.cache_dir);
         } else {
@@ -561,10 +587,47 @@ Project::Opened Project::open(const OpenOptions& options) {
     // Marked before any run writes the index: the instantiations they
     // walked hold no more (ProjectIndex::known_instantiations), whether the
     // background index rebuilds them or not.
-    if(options.cache == Cache::Write) {
+    if(options.cache == Cache::Write && !index_waits) {
         index.stale_units();
     }
+    if(index_waits && database) {
+        snapshot_header = header_bytes(*database);
+    }
     return opened;
+}
+
+void Project::look_at_index() {
+    look_at_indexed_files(*this);
+}
+
+std::optional<Affected> Project::refresh_index(llvm::ArrayRef<OpenFile> open) {
+    if(!database || !database->read_only()) {
+        return std::nullopt;
+    }
+    auto advanced = database->advance_read_snapshot();
+    if(!advanced) {
+        LOG_WARN("Cannot advance the read-only index snapshot: {}", advanced.error());
+        return std::nullopt;
+    }
+    auto header = header_bytes(*database);
+    if(snapshot_header && header == *snapshot_header) {
+        database->retire_old_snapshot();
+        return std::nullopt;
+    }
+    look_at_indexed_files(*this);
+    auto affected = files_changed(file_table.disk.take_changes(), open);
+    background_index.clear_pending();
+    index.clear();
+    database->retire_old_snapshot();
+    auto loaded = index.open(*database);
+    if(loaded != index::LoadResult::Loaded && loaded != index::LoadResult::Empty) {
+        LOG_WARN("Cannot reload the read-only index snapshot");
+        index.clear();
+        snapshot_header.reset();
+        return std::nullopt;
+    }
+    snapshot_header = std::move(header);
+    return affected;
 }
 
 async::task<std::expected<index::WriterLock, index::WriterLock::Refused>>
@@ -603,13 +666,18 @@ CDBDiff Project::open_index(index::WriterLock lock, Opened& opened) {
     // builds and consumers never cross stores; fast handover opens the shared one.
     bool promoting = precompiled_store.has_value();
     if(auto conflict = check_cache_ownership(*this); !conflict.empty()) {
+        index.clear();
+        database.reset();
+        snapshot_header.reset();
         opened.unwritable = std::move(conflict);
         return {};
     }
+    background_index.clear_pending();
     // Always clear any pre-open miss caches or locally merged shards before
     // binding the persisted database.
     index.clear();
     database.reset();
+    snapshot_header.reset();
     if(!promoting && !open_precompiled_store(*this, /*read_only=*/false, opened)) {
         return {};
     }
@@ -626,7 +694,11 @@ CDBDiff Project::open_index(index::WriterLock lock, Opened& opened) {
         return {};
     }
     auto joined = sync_saved_members(*this, *database);
-    load_saved_state(*this, true, false, opened);
+    saved_quick_scans.reload(*this);
+    if(saved_quick_scans.has_unsaved_state(*this)) {
+        on_metadata_changed.emit();
+    }
+    load_saved_state(*this, true, false, opened, {.merge_precompiled = promoting});
     if(!opened.unwritable.empty()) {
         writer_lock.reset();
         index.clear();
@@ -638,6 +710,7 @@ CDBDiff Project::open_index(index::WriterLock lock, Opened& opened) {
         return joined;
     }
     index.stale_units();
+    look_at_indexed_files(*this);
     opened.members = members();
     return joined;
 }

@@ -326,17 +326,6 @@ chrono::milliseconds writer_poll_interval() {
 
 }  // namespace
 
-void ServedProject::start_writer_services() {
-    if(project.database && !project.database->read_only()) {
-        start_control_listener();
-    }
-    project.background_index.start({.skipped_diagnostics = !project.rules.parses_every_body()});
-    bg_tasks.spawn(checkpoint_task());
-    if(project.choices.dirty || project.precompiled_dirty) {
-        schedule_metadata_flush();
-    }
-}
-
 void ServedProject::serve() {
     bool was_opening = readiness == Readiness::Opening;
     started = true;
@@ -372,8 +361,6 @@ void ServedProject::serve() {
         schedule_metadata_flush();
     }
     for(auto& [path_id, document]: documents) {
-        project.background_index.index_related_first(path_id);
-        book_skipped_diagnostics(path_id, true);
         decide_compiling(path_id);
     }
     loaded.set();
@@ -403,6 +390,27 @@ void ServedProject::serve() {
     }
 }
 
+void ServedProject::start_writer_services() {
+    if(writer_services_started || broken()) {
+        return;
+    }
+    bool can_index = project.root.empty() || (project.database && !project.database->read_only());
+    if(!can_index) {
+        return;
+    }
+    writer_services_started = true;
+    if(!project.root.empty()) {
+        start_control_listener();
+        bg_tasks.spawn(checkpoint_task());
+    }
+    project.background_index.start({.skipped_diagnostics = !project.rules.parses_every_body()});
+    for(auto& [path_id, document]: documents) {
+        project.background_index.index_related_first(path_id);
+        book_skipped_diagnostics(path_id, true);
+    }
+    schedule_metadata_flush();
+}
+
 async::task<> ServedProject::open_index_task() {
     auto lock = co_await project.wait_for_writer();
     if(server.shutting_down() || readiness == Readiness::Stopping) {
@@ -412,21 +420,20 @@ async::task<> ServedProject::open_index_task() {
         co_return;
     }
     if(lock) {
+        project.look_at_index();
+        server.apply_disk_changes();
         Project::Opened opened;
         auto commands = project.open_index(std::move(*lock), opened);
-        if(opened.unwritable.empty()) {
-            if(!commands.empty()) {
-                commands_changed(std::move(commands), /*from_snapshot=*/true);
-            }
-        } else {
+        if(!opened.unwritable.empty()) {
             refuse_cache(opened.unwritable);
+            co_return;
+        }
+        if(!commands.empty()) {
+            commands_changed(std::move(commands), /*from_snapshot=*/true);
         }
     } else if(lock.error() == index::WriterLock::Refused::Unopenable) {
         project.index_waits = false;
-        refuse_cache(std::format(
-            "Cannot open the index writer lock under {}; give clice write access to it, or set "
-            "`cache_dir` in clice.toml to a directory it can write",
-            std::string_view(project.settings.cache_dir)));
+        refuse_cache(project.writer_lock_error());
     } else {
         Project::Opened opened;
         project.open_without_index(opened);
@@ -443,6 +450,33 @@ async::task<> ServedProject::open_index_task() {
         }
     }
     serve();
+    if(project.database && project.database->read_only()) {
+        bg_tasks.spawn(refresh_index_task());
+    }
+}
+
+async::task<> ServedProject::refresh_index_task() {
+    while(project.database && project.database->read_only()) {
+        // Time is the feature: follow the writer without pinning old LMDB pages.
+        co_await async::sleep(chrono::seconds(1));
+        if(!project.database || !project.database->read_only()) {
+            continue;
+        }
+        auto affected = project.refresh_index(open_files());
+        if(!affected) {
+            continue;
+        }
+        follow(*affected);
+        // The refreshed index already describes the disk those changes built.
+        project.background_index.clear_pending();
+        for(auto& [path_id, document]: documents) {
+            merge_again(path_id);
+        }
+        if(auto* client = server.client) {
+            client->refresh();
+        }
+        server.hooks.happened(LoopEvent::IndexRefreshed);
+    }
 }
 
 void ServedProject::refresh_open_documents(bool force_refresh) {
@@ -551,6 +585,7 @@ void ServedProject::promote_to_writer(index::WriterLock lock) {
         client->report_indexing_state();
     }
     server.hooks.happened(LoopEvent::WriterPromoted);
+    server.hooks.happened(LoopEvent::WriterReady);
 }
 
 bool ServedProject::ready_to_compile() const {
@@ -690,8 +725,10 @@ void ServedProject::adopt(Fid path_id) {
         schedule_metadata_flush();
     }
     server.recheck_choice(path_id);
-    project.background_index.index_related_first(path_id);
-    book_skipped_diagnostics(path_id, true);
+    if(project.background_index.started()) {
+        project.background_index.index_related_first(path_id);
+        book_skipped_diagnostics(path_id, true);
+    }
     decide_compiling(path_id);
 }
 
@@ -705,8 +742,12 @@ void ServedProject::decide_compiling(Fid path_id) {
     if(auto* shard = project.index.shard(path_id)) {
         // A buffer that already diverges from the indexed content (a
         // restored unsaved file) can never be served read-only: it compiles
-        // now instead of answering empty until the first edit.
-        if(!shard->matches_content(*session.source)) {
+        // now instead of answering empty until the first edit. While the
+        // background index is off, a content-stale shard cannot arrive soon
+        // either and needs the same fallback.
+        if(!shard->matches_content(*session.source) ||
+           (!background.started() &&
+            background.queue().pending_kind(path_id) == ReindexKind::Rebuild)) {
             start_compiling(path_id);
         }
         return;

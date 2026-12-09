@@ -171,6 +171,10 @@ public:
                                     llvm::StringRef key,
                                     bool aux = false) const;
 
+    /// Find a blob as find does, first adopting one another process committed
+    /// after this writable store opened. Does not count as a use.
+    std::optional<std::string> adopt(llvm::StringRef ns, llvm::StringRef key, bool aux = false);
+
     /// Return the key's aux blob path when the entry exists and its aux
     /// blob was committed.  Also refreshes last-accessed.  A miss with a
     /// present primary means the pair is incomplete (crash between the two

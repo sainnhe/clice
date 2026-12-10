@@ -113,7 +113,10 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
             hits += 1;
             continue;
         }
-        auto* shard = this->shard(global_id);
+        auto staged = ranges::find_if(replacements,
+                                      [&](const auto& entry) { return entry.first == global_id; });
+        const Shard* current =
+            staged != replacements.end() ? &staged->second : this->shard(global_id);
 
         auto bytes = view.section_blob(section);
         if(bytes.empty()) {
@@ -148,12 +151,20 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
             return std::unexpected(MergeError::Invalid);
         }
 
+        if(staged != replacements.end() && staged->second.content_hash() != fresh.content_hash()) {
+            LOG_WARN(
+                "The index of {} is not merged: the sections for {} consume different content generations",
+                tu_path,
+                files.resolve(global_id));
+            return std::unexpected(MergeError::Invalid);
+        }
+
         Shard replacement;
-        if(shard && shard->content_hash() == fresh.content_hash()) {
+        if(current && current->content_hash() == fresh.content_hash()) {
             // Same generation, new variant: merge it in, keeping every
             // stored variant — dead ones stay masked until the next save
             // compacts them.
-            auto merged = merge_shards(*shard, shard->variants(), llvm::ArrayRef(fresh));
+            auto merged = merge_shards(*current, current->variants(), llvm::ArrayRef(fresh));
             replacement =
                 Shard::from_buffer(llvm::MemoryBuffer::getMemBufferCopy(as_chars(merged)));
             assert(replacement.loaded() && "a freshly merged shard blob must verify");
@@ -167,7 +178,11 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
             replacement = std::move(fresh);
             rebuilt_ids.push_back(global_id);
         }
-        replacements.emplace_back(global_id, std::move(replacement));
+        if(staged != replacements.end()) {
+            staged->second = std::move(replacement);
+        } else {
+            replacements.emplace_back(global_id, std::move(replacement));
+        }
         section_contributions.emplace_back(local_id, blob_hash);
     }
 
@@ -184,7 +199,18 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
         auto local_id = view.instantiation_path(section);
         auto global_id = file_ids_map[local_id];
         auto generation = read_hash(local_id);
-        const InstantiationShard* stored = instantiation_shard(global_id);
+        auto staged = ranges::find_if(instantiation_replacements,
+                                      [&](const auto& entry) { return entry.first == global_id; });
+        const InstantiationShard* stored = staged != instantiation_replacements.end()
+                                               ? &staged->second
+                                               : instantiation_shard(global_id);
+        if(staged != instantiation_replacements.end() && stored->content_hash() != generation) {
+            LOG_WARN(
+                "The index of {} is not merged: the instantiation sections for {} consume different content generations",
+                tu_path,
+                files.resolve(global_id));
+            return std::unexpected(MergeError::Invalid);
+        }
         if(stored && stored->content_hash() != generation) {
             stored = nullptr;
         }
@@ -252,7 +278,11 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
         auto replacement = InstantiationShard::from_buffer(
             llvm::MemoryBuffer::getMemBufferCopy(merged ? as_chars(*merged) : ""));
         assert(replacement.loaded() && "a freshly merged instantiation blob must verify");
-        instantiation_replacements.emplace_back(global_id, std::move(replacement));
+        if(staged != instantiation_replacements.end()) {
+            staged->second = std::move(replacement);
+        } else {
+            instantiation_replacements.emplace_back(global_id, std::move(replacement));
+        }
     }
 
     // The first commit: what the external symbols are, before the shards
@@ -390,12 +420,12 @@ std::expected<IndexReport, MergeError> ProjectIndex::merge(llvm::StringRef tu_in
     // TUs' contributions pin. Those owners are usually already pending from
     // the same content event (enqueue dedupes); one whose attempt already
     // failed — or that reads fresh by hash after a revert, which is why
-    // ContentChanged — has no in-process event left to rebuild its index.
+    // VariantLost — has no in-process event left to rebuild its index.
     for(auto path_id: rebuilt_ids) {
         auto* rebuilt = shard(path_id);
         for_each_contribution(path_id, [&](Fid tu, std::uint64_t variant) {
             if(!rebuilt->has_variant(variant)) {
-                owe(tu, report);
+                owe(tu, path_id, report);
             }
         });
     }
@@ -493,11 +523,11 @@ void ProjectIndex::mark_outdated(Fid tu) {
 }
 
 void ProjectIndex::requeue_owners(Fid path_id, IndexReport& report) {
-    for_each_contribution(path_id, [&](Fid tu, std::uint64_t) { owe(tu, report); });
+    for_each_contribution(path_id, [&](Fid tu, std::uint64_t) { owe(tu, path_id, report); });
 }
 
-void ProjectIndex::owe(Fid tu, IndexReport& report) {
-    report.add_reindex(tu);
+void ProjectIndex::owe(Fid tu, Fid file, IndexReport& report) {
+    report.add_variant_lost(tu, file);
     header_changed = owed.insert(tu).second || header_changed;
 }
 

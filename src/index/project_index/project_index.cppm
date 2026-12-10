@@ -18,16 +18,26 @@ struct IndexInternals;
 
 namespace clice::index {
 
+/// A unit whose contributed variant disappeared when `file` was rebuilt.
+struct VariantLoss {
+    Fid unit;
+    Fid file;
+};
+
 /// What one index-changing call did to state others own. Collections are
 /// deduplicated.
 class IndexReport {
 public:
-    /// TUs owed a ContentChanged reindex: their index is missing,
-    /// stale or discarded and no in-process event would rebuild it.
-    /// The background index takes these before the current attempt
-    /// finishes.
+    /// TUs owed an ordinary reindex: their index is missing or stale and
+    /// no in-process event would rebuild it. The background index takes
+    /// these before the current attempt finishes.
     llvm::ArrayRef<Fid> reindex() const {
         return reindex_ids;
+    }
+
+    /// Units and the rebuilt files whose variants they must restore.
+    llvm::ArrayRef<VariantLoss> variant_lost() const {
+        return variant_losses;
     }
 
     /// Files whose stored index was replaced, re-masked or dropped
@@ -41,6 +51,16 @@ public:
         if(reindex_seen.insert(id).second) {
             reindex_ids.push_back(id);
         }
+    }
+
+    void add_variant_lost(Fid unit, Fid file) {
+        if(variant_lost_seen.insert({unit, file}).second) {
+            variant_losses.push_back({unit, file});
+        }
+    }
+
+    bool owes_reindex() const {
+        return !reindex_ids.empty() || !variant_losses.empty();
     }
 
     void add_index_changed(Fid id) {
@@ -58,9 +78,13 @@ public:
 private:
     llvm::SmallVector<Fid> reindex_ids;
 
+    llvm::SmallVector<VariantLoss> variant_losses;
+
     llvm::SmallVector<Fid> index_ids;
 
     llvm::DenseSet<Fid> reindex_seen;
+
+    llvm::DenseSet<std::pair<Fid, Fid>> variant_lost_seen;
 
     llvm::DenseSet<Fid> index_seen;
 };
@@ -694,15 +718,15 @@ private:
     /// the next save removes them.
     void drop_search_runs(std::uint32_t runs);
 
-    /// Add every TU contributing to `file`'s shard to the report's
-    /// reindexes. Used when the file's resident index is lost while its
+    /// Report every TU contributing to `file`'s shard as having lost its
+    /// variant. Used when the file's resident index is lost while its
     /// manifests still read fresh: no in-process event would ever rebuild
     /// it, and no start-up scan would either.
     void requeue_owners(Fid file, IndexReport& report);
 
     /// `tu`'s contribution to a file is no longer stored: it is owed a
     /// reindex (owed_units) and the report asks for one.
-    void owe(Fid tu, IndexReport& report);
+    void owe(Fid tu, Fid file, IndexReport& report);
 
     /// Two-layer staleness test on a FileVersion, cached per pass; a hash
     /// match after a stat mismatch repairs the version's stat fast path in

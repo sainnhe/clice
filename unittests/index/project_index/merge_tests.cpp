@@ -314,6 +314,24 @@ ZEST_CASE(HeaderRegenerationReplaces) {
             llvm::xxh3_64bits("#pragma once\ninline int dep() { return 2; }\n"));
 }
 
+ZEST_CASE(MergesSelfIncludeSections) {
+    TempDir tmp;
+    tmp.touch("self.c",
+              "#ifndef PASS2\nint first();\n#else\nint second();\n#endif\n"
+              "#ifndef PASS2\n#define PASS2\n#include \"self.c\"\n#endif\n");
+    fx.list_units(tmp, {{"self.c"}});
+
+    auto indexed = index_file(tmp, tmp.path("self.c"));
+    ZASSERT(!indexed.data.empty());
+    ZASSERT(merge(indexed.data));
+
+    auto file = project.file_table.intern(Spelling::absolute(indexed.tu_path));
+    ZASSERT(project.index.shard(file));
+    ZEXPECT(project.index.shard(file)->variants().size() == 2u);
+    ZEXPECT(!fx.queue.contains(file));
+    ZEXPECT(!project.index.owed_units().contains(file));
+}
+
 ZEST_CASE(RebuildRequeuesPinnedOwner) {
     TempDir tmp;
     tmp.touch("gen.h",
@@ -335,12 +353,15 @@ ZEST_CASE(RebuildRequeuesPinnedOwner) {
     merge(b.data);
     auto b_tu = project.file_table.intern(Spelling::absolute(b.tu_path));
     ZASSERT(!fx.queue.pending_reason(b_tu).has_value());
+    fx.background.enqueue(b_tu, ReindexReason::DepsOnly);
+    auto b_in_flight = fx.take();
+    ZASSERT(b_in_flight);
 
     // The header moves to a new content generation and only ga catches up:
     // the rebuilt blob discards gb's variant. With no pending slot left for
     // gb, no in-process event would rebuild its variant — the rebuild itself
-    // must re-enqueue it, and as ContentChanged: a reverted header reads
-    // fresh by hash, which a deps-only slot would skip past.
+    // must re-enqueue it as VariantLost: a reverted header reads fresh by
+    // hash, which a deps-only slot would skip past.
     tmp.touch("gen.h",
               "#pragma once\n#ifdef MODE\nint gen_mode();\n#endif\n"
               "inline int gen_fn() { return 2; }\n");
@@ -350,10 +371,17 @@ ZEST_CASE(RebuildRequeuesPinnedOwner) {
     auto header_id = project.file_table.intern(Spelling::absolute(tmp.path("gen.h")));
     ZASSERT(project.index.shard(header_id)->variants().size() == std::size_t(1));
 
-    ZASSERT(fx.queue.pending_reason(b_tu) == ReindexReason::ContentChanged);
+    ZASSERT(fx.queue.pending_reason(b_tu) == ReindexReason::VariantLost);
+    ZASSERT(!fx.queue.outdated(*b_in_flight));
     // ga's own fresh pin is stored: the rebuild must not re-enqueue it.
     ZASSERT(!fx.queue.pending_reason(project.file_table.intern(Spelling::absolute(a2.tu_path)))
                  .has_value());
+
+    auto b2 = index_file(tmp, tmp.path("gb.cpp"), {"-DMODE"});
+    ZASSERT(!b2.data.empty());
+    ZASSERT(merge(b2.data));
+    fx.queue.finish(*b_in_flight);
+    ZEXPECT(!fx.queue.contains(b_tu));
 }
 
 ZEST_CASE(RejectsCorruptSection) {

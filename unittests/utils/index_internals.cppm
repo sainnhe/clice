@@ -77,7 +77,7 @@ struct IndexInternals {
     /// contributed does (ProjectIndex::owed_units).
     static void owe(index::ProjectIndex& index, Fid tu) {
         index::IndexReport report;
-        index.owe(tu, report);
+        index.owe(tu, tu, report);
     }
 
     /// The id the database names `file` by, handed out on first use.

@@ -160,6 +160,99 @@ ZEST_CASE(RequeueCarriesContent) {
     ZEXPECT(queue.queued() == 1u);
 }
 
+ZEST_CASE(VariantLostDoesNotOutdateInflight) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto taken = take();
+    ZASSERT(taken);
+
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+    ZEXPECT(queue.queued() == 0u);
+    ZEXPECT(!queue.outdated(*taken));
+
+    queue.finish(*taken);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(VariantLostFailureRequeues) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+
+    ZEXPECT(queue.on_dispatch_failure(*taken, Failure::Lost) == Decision::Requeued);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+    ZEXPECT(queue.queued() == 1u);
+
+    auto retry = take();
+    ZASSERT(retry);
+    queue.finish(*retry);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(ContentOutdatesVariantLost) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+    queue.record(Fid{1}, ReindexReason::ContentChanged);
+
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::ContentChanged);
+    ZEXPECT(queue.outdated(*taken));
+}
+
+ZEST_CASE(QueuedVariantLostPriority) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto deps = queue.peek(Fid{1});
+    ZASSERT(deps);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+    auto variant = queue.peek(Fid{1});
+    ZASSERT(variant);
+    ZEXPECT(variant->seq == deps->seq);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+    ZEXPECT(queue.peek(Fid{1})->seq == variant->seq);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+}
+
+ZEST_CASE(VariantLostSurvivesDepsOnlyAndFailure) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::DepsOnly);
+
+    ZEXPECT(queue.on_dispatch_failure(*taken, Failure::Lost) == Decision::Requeued);
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+
+    auto retry = take();
+    ZASSERT(retry);
+    ZEXPECT(!queue.outdated(*retry));
+    queue.finish(*retry);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(NewerBookingOwnsVariantRepair) {
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    auto old = take();
+    ZASSERT(old);
+    queue.record(Fid{1}, ReindexReason::DepsOnly);
+    queue.record(Fid{1}, ReindexReason::VariantLost);
+
+    ZEXPECT(queue.pending_reason(Fid{1}) == ReindexReason::VariantLost);
+    ZEXPECT(queue.outdated(*old));
+    ZEXPECT(queue.on_dispatch_failure(*old, Failure::Lost) == Decision::Outdated);
+
+    auto repair = take();
+    ZASSERT(repair);
+    ZEXPECT(!queue.outdated(*repair));
+    queue.finish(*repair);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
 ZEST_CASE(OwnCrashGivesUp) {
     // A run that crashed its worker would crash the retry too: no requeue,
     // the file waits for its content to change.

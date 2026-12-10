@@ -26,6 +26,10 @@ enum class ReindexReason : std::uint8_t {
     /// its index is positionally intact — at worst semantically
     /// behind — and keeps serving until the reindex finishes.
     DepsOnly,
+    /// A shard rebuild discarded the variant this file's manifest
+    /// contributed. Its content may be current, but only a compile can
+    /// restore the contribution.
+    VariantLost,
     /// The file's own content changed: its index describes text that
     /// no longer exists, so queries skip this file's contribution until
     /// the reindex finishes.
@@ -93,9 +97,10 @@ public:
     /// Record (or refresh) why a file is pending, queueing it when it holds
     /// no place not taken yet; `diagnostics` asks the run for the file's
     /// skipped-body diagnostics, which it keeps until the entry finishes.
-    /// Every recording shields the entry from an in-flight attempt's finish;
-    /// ContentChanged additionally starts a fresh crash budget — the crashes
-    /// the old bytes caused say nothing about the fixed ones.
+    /// Every recording shields the entry from an in-flight attempt's finish,
+    /// except VariantLost with no newer booking, which that attempt may
+    /// satisfy. ContentChanged additionally starts a fresh crash budget —
+    /// the crashes the old bytes caused say nothing about the fixed ones.
     void record(Fid id, ReindexReason reason, bool diagnostics = false);
 
     /// Move the places of `files` to the front of the places not taken yet,
@@ -148,8 +153,8 @@ public:
     void finish(const TakenReindex& taken);
 
     /// The taken reindex's result no longer commits: the entry was cleared,
-    /// or a ContentChanged recording overtook the launch — its bytes
-    /// describe text that no longer exists. A deps-only recording is
+    /// a ContentChanged recording overtook the launch, or a newer attempt
+    /// owns the lost variant's repair. A deps-only recording alone is
     /// deliberately NOT outdating it: the in-flight index is positionally
     /// right, and suppressing it would trade a tolerated semantic drift for
     /// a coverage hole.
@@ -219,10 +224,13 @@ private:
         ReindexReason reason;
         std::uint64_t seq;
         /// The sequence number of the newest ContentChanged recording.
-        /// outdated() compares against this, not `seq`: a deps-only requeue
-        /// during a flight bumps `seq` (to survive the finish) but must not
-        /// discard an in-flight content run.
+        /// A deps-only recording may bump `seq` without making the
+        /// in-flight result's content stale.
         std::uint64_t content_seq;
+
+        /// The sequence number of the attempt expected to restore a lost
+        /// variant; zero when none is owed. An older attempt is outdated.
+        std::uint64_t variant_seq = 0;
 
         /// Lost-run requeues of this entry. Bounds the damage of a file
         /// whose runs keep dying without the worker naming it (an OOM
@@ -232,6 +240,8 @@ private:
         /// A booking asked for the file's skipped-body diagnostics.
         bool diagnostics = false;
     };
+
+    void record(Fid id, ReindexReason reason, bool diagnostics, bool absorb_in_flight);
 
     llvm::DenseMap<Fid, Entry> entries;
 
@@ -331,7 +341,7 @@ public:
     /// unit outdated (ProjectIndex::mark_outdated), DepsOnly, so that a cold
     /// start with a warm index keeps serving the stored shards instead of
     /// blanking every query until the pass drains, and the units owed the
-    /// variants a rebuild discarded, read fresh by content.
+    /// variants a rebuild discarded, VariantLost.
     void start(BackgroundOptions options = {});
 
     /// Passes run: started and not stopped.
@@ -357,9 +367,8 @@ public:
     }
 
     /// Book a reindex of the file. A file booked twice keeps a single queue
-    /// entry; its reason is upgraded to ContentChanged if either booking
-    /// says so (a file both cascaded onto and edited is as stale as the
-    /// edit makes it). False for a file the build does not compile as a
+    /// entry; reasons obey ContentChanged > VariantLost > DepsOnly within a
+    /// queued place. False for a file the build does not compile as a
     /// unit, or one a rule keeps out of the index: nothing is booked and no
     /// attempt will ever finish.
     bool enqueue(Fid file, ReindexReason reason, bool diagnostics = false);
@@ -476,6 +485,14 @@ public:
         return indexed_units;
     }
 
+    std::size_t discarded() const {
+        return discarded_units;
+    }
+
+    std::uint64_t discarded_worker_ms() const {
+        return discarded_worker_time;
+    }
+
 private:
     friend struct testing::IndexerFixture;
 
@@ -538,6 +555,10 @@ private:
     llvm::DenseMap<Fid, SkippedDiagnostics> skipped;
 
     std::size_t indexed_units = 0;
+
+    std::size_t discarded_units = 0;
+
+    std::uint64_t discarded_worker_time = 0;
 
     struct AttemptWait {
         std::uint64_t seq;

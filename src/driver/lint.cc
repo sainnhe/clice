@@ -189,10 +189,11 @@ async::task<bool> lint_compile(BatchRun& run,
             co_return false;
         }
         case Skipped:
+        case Discarded:
         case Failed: {
-            // Skipped means no real compile command (the index path keeps
-            // the last-known index then; lint has nothing to keep) — either way
-            // the TU went unchecked. A command clang rejected says why.
+            // The TU went unchecked. Skipped means no real compile command
+            // (the index path keeps the last-known index then; lint has
+            // nothing to keep). A command clang rejected says why.
             ranges::move(result->tidy_diagnostics, std::back_inserter(pass.findings));
             LOG_WARN("Lint failed for {}: {}",
                      file,

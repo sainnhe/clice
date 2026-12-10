@@ -294,6 +294,10 @@ public:
         return scheduler.background_limit(chrono::steady_clock::now());
     }
 
+    SchedulerMetrics scheduler_metrics() const {
+        return scheduler.metrics();
+    }
+
     /// The user did something the pool does not see: didOpen, didChange,
     /// didSave and friends. Requests need no call of their own — every
     /// stateful dispatch and every High stateless dispatch counts.

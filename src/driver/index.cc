@@ -190,10 +190,14 @@ async::task<> index_batch(BatchRun& run, const BatchOptions& options, BatchResul
             }
         });
     }
+    Timer background_timer;
+    auto scheduler_before = run.pool.scheduler_metrics();
     background.start({.errors = true});
     Lifetime lifetime(run);
     lifetime.aux.spawn(progress_ticker(run, options));
     co_await async::with_token(background.wait_idle(), lifetime.stop.token());
+    auto background_ms = background_timer.ms();
+    auto scheduler_after = run.pool.scheduler_metrics();
     // The counts read every shard and symbol record: taken before the final
     // save, damage they meet first is discarded there like any other.
     if(!lifetime.stop_requested) {
@@ -203,6 +207,17 @@ async::task<> index_batch(BatchRun& run, const BatchOptions& options, BatchResul
         result.damaged = project.index.damaged();
     }
     auto interrupted = co_await lifetime.finish();
+    auto elapsed_ms = timer.ms();
+    auto worker_ms = scheduler_after.background_worker_ms - scheduler_before.background_worker_ms;
+    LOG_PERF("index",
+             "phase=summary indexed={} discarded={} discarded_worker_ms={} average_workers={:.2f} "
+             "memory_wait_ms={} elapsed_ms={}",
+             background.indexed(),
+             background.discarded(),
+             background.discarded_worker_ms(),
+             background_ms > 0 ? static_cast<double>(worker_ms) / background_ms : 0.0,
+             scheduler_after.memory_waiting_ms - scheduler_before.memory_waiting_ms,
+             elapsed_ms);
     // The shutdown save was the last retry for failed writes; whatever is
     // still dirty never reached disk and a rerun cannot resume from it.
     result.unsaved = project.has_unsaved_state();

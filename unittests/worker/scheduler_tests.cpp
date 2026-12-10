@@ -821,6 +821,56 @@ ZEST_CASE(LearnedEstimateRunsCapped) {
     ZEXPECT(core.all<scheduler::Dispatch>().size() == WorkerScheduler::learned_runs);
 }
 
+ZEST_CASE(MetricsAccumulateWorkerAndMemoryWaitTime) {
+    {
+        Core core(2);
+        core.submit(1, Priority::Low);
+        core.submit(2, Priority::Low);
+        core.advance(seconds(2));
+        core.sample(16 * GiB);
+        ZEXPECT(core.scheduler.metrics().background_worker_ms == 4000u);
+        ZEXPECT(core.scheduler.metrics().memory_waiting_ms == 0u);
+    }
+
+    {
+        Core core(2);
+        core.submit(1, Priority::Low, {.peak = 1 * GiB});
+        core.sample(3 * GiB,
+                    {
+                        {.slot = 0, .memory = 1 * GiB}
+        });
+        core.submit(2, Priority::Low, {.peak = 6 * GiB});
+        ZEXPECT(!core.slot_of(2));
+        core.advance(seconds(3));
+        core.sample(3 * GiB,
+                    {
+                        {.slot = 0, .memory = 1 * GiB}
+        });
+        ZEXPECT(core.scheduler.metrics().background_worker_ms == 3000u);
+        ZEXPECT(core.scheduler.metrics().memory_waiting_ms == 3000u);
+    }
+}
+
+ZEST_CASE(MemoryWaitStopsWhenHeadLeavesQueue) {
+    Core core(2);
+    core.submit(1, Priority::Low, {.peak = 1 * GiB});
+    core.sample(3 * GiB,
+                {
+                    {.slot = 0, .memory = 1 * GiB}
+    });
+    core.submit(2, Priority::Low, {.peak = 6 * GiB});
+    ZEXPECT(!core.slot_of(2));
+
+    core.scheduler.cancel(2, core.now);
+    core.take();
+    core.advance(seconds(3));
+    core.sample(3 * GiB,
+                {
+                    {.slot = 0, .memory = 1 * GiB}
+    });
+    ZEXPECT(core.scheduler.metrics().memory_waiting_ms == 0u);
+}
+
 ZEST_CASE(RejectsBackgroundAfterMemoryWaitLimit) {
     Core core(1);
     core.sample(200 * MiB);

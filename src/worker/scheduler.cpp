@@ -183,6 +183,15 @@ void WorkerScheduler::user_activity(SchedulerTime now) {
 void WorkerScheduler::sample(SchedulerSample sample,
                              llvm::ArrayRef<WorkerSample> workers,
                              SchedulerTime now) {
+    if(last_metrics_sample && now > *last_metrics_sample) {
+        auto elapsed =
+            chrono::duration_cast<chrono::milliseconds>(now - *last_metrics_sample).count();
+        cumulative.background_worker_ms += running(Priority::Low) * elapsed;
+        if(memory_blocked) {
+            cumulative.memory_waiting_ms += elapsed;
+        }
+    }
+    last_metrics_sample = now;
     for(auto& worker: workers) {
         auto& slot = slots.at(worker.slot);
         slot.memory = worker.memory;
@@ -439,6 +448,7 @@ void WorkerScheduler::decide(SchedulerTime now) {
 }
 
 void WorkerScheduler::dispatch(SchedulerTime now) {
+    memory_blocked = false;
     while(!high_queue.empty()) {
         auto* slot = idle_slot();
         if(!slot) {
@@ -499,6 +509,7 @@ void WorkerScheduler::dispatch(SchedulerTime now) {
             memory_starved.reset();
             memory_rejected = false;
         }
+        memory_blocked = true;
         if(!memory_wait || memory_wait->first != head.id) {
             memory_wait = {head.id, now};
         }

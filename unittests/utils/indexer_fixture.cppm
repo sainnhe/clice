@@ -163,6 +163,14 @@ struct IndexerFixture {
         queue.entries.find(id)->second.requeues = n;
     }
 
+    /// Take the next queued reindex as a real dispatch does.
+    std::optional<ReindexQueue::TakenReindex> take() {
+        queue.begin_pass([](Fid) { return false; });
+        auto taken = queue.take_next();
+        queue.end_pass();
+        return taken;
+    }
+
     /// Consume the queued place as a dispatch would, so a later enqueue
     /// takes the fresh-place (mid-flight) path.
     void consume(Fid id) {

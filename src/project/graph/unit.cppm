@@ -44,10 +44,10 @@ struct UnitRequest {
     std::optional<ContextChoice> entry;
 
     /// Whether the index the compile built no longer describes the unit when
-    /// it would merge (ReindexQueue::outdated): a newer content-level
-    /// invalidation during the build, or a removal clearing the entry. The
-    /// merge is dropped then; the follow-up attempt redoes it. Null when every
-    /// result merges.
+    /// it would merge (ReindexQueue::outdated): a newer content or variant
+    /// invalidation this attempt cannot satisfy, or a removal clearing the
+    /// entry. The merge is dropped then; the follow-up attempt redoes it.
+    /// Null when every result merges.
     std::function<bool()> outdated;
 };
 
@@ -100,9 +100,11 @@ struct UnitResult {
         /// The compile produced what was asked (the index merged into the
         /// project index, the tidy findings arrived in the result).
         Completed,
-        /// Deliberately produced nothing: the result is outdated, or the TU
-        /// has no real command but keeps its last-known index.
+        /// Deliberately produced nothing: the TU has no real command but
+        /// keeps its last-known index.
         Skipped,
+        /// The compile finished, but a newer invalidation dropped its result.
+        Discarded,
         /// Terminal failure on current content: the worker rejected the TU,
         /// returned an empty or unverifiable result, the merge was
         /// rejected, or the TU has no real command and no surviving index.

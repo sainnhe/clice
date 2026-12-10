@@ -821,7 +821,7 @@ ZEST_CASE(SaveRetiresPinnedShard) {
     // reverted header even reads fresh by hash), so the retirement must
     // re-enqueue pb itself.
     ZASSERT(fx.queue.pending_reason(project.file_table.intern(Spelling::absolute(b.tu_path))) ==
-            ReindexReason::ContentChanged);
+            ReindexReason::VariantLost);
 }
 
 ZEST_CASE(FailedWriteNotCounted) {

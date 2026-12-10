@@ -176,8 +176,9 @@ async::task<UnitResult>
         cost.peak = manifest->peak;
     }
     std::uint64_t measured = 0;
-    Timer timer;
+    Timer worker_timer;
     auto reached_worker = [&] {
+        worker_timer.start = chrono::steady_clock::now();
         project.compiling[path_id] = chrono::steady_clock::now();
         return true;
     };
@@ -217,7 +218,7 @@ async::task<UnitResult>
         }
         history().crashed_over_pch.clear();
         history().named_oom = false;
-        auto run_ms = timer.ms();
+        auto run_ms = worker_timer.ms();
         auto& value = reply.value();
         auto index_bytes = transfer.receive(value.tu_index_data, value.index_in_file);
         if(!index_bytes) {
@@ -243,7 +244,7 @@ async::task<UnitResult>
                 LOG_INFO(
                     "{} or a file it includes changed while it was indexed; the result is dropped",
                     file_path);
-                co_return UnitResult{.status = Status::Skipped};
+                co_return UnitResult{.status = Status::Discarded, .perf = result.perf};
             }
             Timer merge_timer;
             // A worker that could not read its own memory measured nothing:
@@ -346,6 +347,7 @@ async::task<Result> attempt_compile(Project& project,
         case Completed: co_return Result::Success;
         case Failed: co_return Result::Failed;
         case Skipped:
+        case Discarded:
         case Crashed:
         case Lost:
         case Preempted:

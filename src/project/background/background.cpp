@@ -38,9 +38,10 @@ async::task<> BackgroundIndex::run(ReindexQueue::TakenReindex taken,
     // to see a file's own edit (it validates the recorded
     // dependencies), so only deps-only reindexes — where it exists to
     // deduplicate cascade storms — may take the shortcut.
-    bool content_changed = reindexes.pending_reason(path_id) == ReindexReason::ContentChanged;
+    auto reason = reindexes.pending_reason(path_id);
+    bool must_compile = reason && *reason != ReindexReason::DepsOnly;
     bool diagnostics = reindexes.wants_diagnostics(path_id);
-    if(content_changed || diagnostics || !project.index_holds(path_id)) {
+    if(must_compile || diagnostics || !project.index_holds(path_id)) {
         LOG_INFO("[{}/{}] Indexing {}", index, total, file_path);
         Timer timer;
         // A build compiling the unit indexes it but brings no such
@@ -91,6 +92,16 @@ async::task<> BackgroundIndex::run(ReindexQueue::TakenReindex taken,
                 break;
             }
             case Status::Skipped: {
+                break;
+            }
+            case Status::Discarded: {
+                discarded_units += 1;
+                discarded_worker_time += result->perf.index_ms;
+                LOG_PERF("index",
+                         "event=discard file={} index_ms={} reason={}",
+                         file_path,
+                         result->perf.index_ms,
+                         reindexes.contains(path_id) ? "content_changed" : "cleared");
                 break;
             }
             case Status::Failed: {
@@ -418,7 +429,7 @@ void BackgroundIndex::start(BackgroundOptions options) {
         enqueue(unit, ReindexReason::DepsOnly);
     }
     for(auto unit: index.owed_units()) {
-        enqueue(unit, ReindexReason::ContentChanged);
+        enqueue(unit, ReindexReason::VariantLost);
     }
     schedule();
 }

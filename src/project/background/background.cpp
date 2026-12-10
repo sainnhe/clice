@@ -45,12 +45,12 @@ async::task<> BackgroundIndex::run(ReindexQueue::TakenReindex taken,
     using Status = UnitResult::Status;
     auto path_id = taken.id;
     auto file_path = std::string(project.file_table.resolve(path_id));
-    bool rebuild = taken.work.kind == ReindexKind::Rebuild;
+    bool must_compile = taken.work.kind != ReindexKind::Check;
     bool diagnostics = taken.work.diagnostics;
     bool retired_entry = false;
     std::uint64_t wake_through = taken.seq;
 
-    if(rebuild || diagnostics || !project.index_holds(path_id)) {
+    if(must_compile || diagnostics || !project.index_holds(path_id)) {
         std::optional<UnitResult> result;
         Timer timer;
         // A build compiling the unit indexes it but brings no skipped-body
@@ -92,7 +92,17 @@ async::task<> BackgroundIndex::run(ReindexQueue::TakenReindex taken,
         switch(result->status) {
             case Status::Completed:
             case Status::Skipped:
+            case Status::Discarded:
             case Status::Failed: {
+                if(result->status == Status::Discarded) {
+                    discarded_units += 1;
+                    discarded_worker_time += result->perf.index_ms;
+                    LOG_PERF("index",
+                             "event=discard file={} index_ms={} reason={}",
+                             file_path,
+                             result->perf.index_ms,
+                             reindexes.contains(path_id) ? "content_changed" : "cleared");
+                }
                 bool was_outdated = reindexes.outdated(taken);
                 bool preserve_diagnostics =
                     wants_skipped && (result->status == Status::Completed || diagnostics);
@@ -523,7 +533,7 @@ void BackgroundIndex::start(BackgroundOptions options) {
         enqueue(unit, ReindexKind::Check);
     }
     for(auto unit: index.owed_units()) {
-        enqueue(unit, ReindexKind::Rebuild);
+        enqueue(unit, ReindexKind::VariantLost);
     }
     schedule();
 }

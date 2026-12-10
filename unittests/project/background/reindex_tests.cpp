@@ -300,6 +300,97 @@ ZEST_CASE(FinishSupersededPreservesDiagnostics) {
     ZEXPECT(!pending->diagnostics);
 }
 
+ZEST_CASE(VariantLostDoesNotOutdateInflight) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    auto taken = take();
+    ZASSERT(taken);
+
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+    ZEXPECT(queue.queued() == 0u);
+    ZEXPECT(!queue.outdated(*taken));
+
+    ZEXPECT(queue.finish(*taken) == Finish::Finished);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(VariantLostFailureRequeues) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+
+    ZEXPECT(queue.on_dispatch_failure(*taken, Failure::Lost).decision == Decision::Requeued);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::VariantLost);
+    ZEXPECT(queue.queued() == 1u);
+
+    auto retry = take();
+    ZASSERT(retry);
+    ZEXPECT(retry->work.kind == ReindexKind::VariantLost);
+    queue.finish(*retry);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(ContentOutdatesVariantLost) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+    queue.record(Fid{1}, ReindexKind::Rebuild);
+
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::Rebuild);
+    ZEXPECT(queue.outdated(*taken));
+}
+
+ZEST_CASE(QueuedVariantLostPriority) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::VariantLost);
+    ZEXPECT(queue.queued() == 1u);
+
+    queue.record(Fid{1}, ReindexKind::Check);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::VariantLost);
+    queue.record(Fid{1}, ReindexKind::Rebuild);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::Rebuild);
+    ZEXPECT(queue.queued() == 1u);
+}
+
+ZEST_CASE(VariantLostSurvivesDepsOnlyAndFailure) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    auto taken = take();
+    ZASSERT(taken);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+    queue.record(Fid{1}, ReindexKind::Check);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::Check);
+
+    ZEXPECT(queue.on_dispatch_failure(*taken, Failure::Lost).decision == Decision::Requeued);
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::VariantLost);
+
+    auto retry = take();
+    ZASSERT(retry);
+    ZEXPECT(!queue.outdated(*retry));
+    queue.finish(*retry);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(NewerBookingOwnsVariantRepair) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    auto old = take();
+    ZASSERT(old);
+    queue.record(Fid{1}, ReindexKind::Check);
+    queue.record(Fid{1}, ReindexKind::VariantLost);
+
+    ZEXPECT(IndexerFixture::pending_kind(queue, Fid{1}) == ReindexKind::VariantLost);
+    ZEXPECT(queue.outdated(*old));
+    ZEXPECT(queue.on_dispatch_failure(*old, Failure::Lost).decision == Decision::Outdated);
+
+    auto repair = take();
+    ZASSERT(repair);
+    ZEXPECT(!queue.outdated(*repair));
+    queue.finish(*repair);
+    ZEXPECT(!queue.contains(Fid{1}));
+}
+
 ZEST_CASE(OwnCrashGivesUp) {
     queue.record(Fid{1}, ReindexKind::Rebuild);
     auto taken = take();
@@ -315,6 +406,24 @@ ZEST_CASE(ClearedEntryDrops) {
     queue.clear(Fid{1});
     ZEXPECT(queue.on_dispatch_failure(*taken, Failure::Lost).decision == Decision::Dropped);
     ZEXPECT(!queue.contains(Fid{1}));
+}
+
+ZEST_CASE(ClearAllResetsPendingCount) {
+    queue.record(Fid{1}, ReindexKind::Check);
+    queue.record(Fid{2}, ReindexKind::Rebuild);
+    ZEXPECT(queue.queued() == 2u);
+
+    queue.clear();
+    ZEXPECT(queue.queued() == 0u);
+    ZEXPECT(!queue.contains(Fid{1}));
+    ZEXPECT(!queue.contains(Fid{2}));
+
+    queue.record(Fid{3}, ReindexKind::Check);
+    ZEXPECT(queue.queued() == 1u);
+    auto taken = take();
+    ZASSERT(taken);
+    ZEXPECT(taken->id == Fid{3});
+    queue.finish(*taken);
 }
 
 ZEST_CASE(ClearedPlaceReused) {

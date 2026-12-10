@@ -5,22 +5,36 @@ import :project.background;
 namespace clice {
 
 void ReindexQueue::record(Fid id, Work work) {
-    seq += 1;
     auto [it, _] = entries.try_emplace(id);
     auto& entry = it->second;
+
+    if(work.kind == ReindexKind::VariantLost && !work.diagnostics && entry.dispatched &&
+       !entry.pending) {
+        // No newer booking arrived after this attempt started: its result is
+        // the variant's repair, so it may merge and finish the booking.
+        entry.variant_seq = entry.dispatched->seq;
+        return;
+    }
+
+    seq += 1;
     entry.latest_seq = seq;
 
     if(work.kind == ReindexKind::Rebuild) {
         entry.content_seq = seq;
+        entry.variant_seq = 0;
         entry.requeues = 0;
+    } else if(work.kind == ReindexKind::VariantLost) {
+        entry.variant_seq = seq;
     }
 
     if(!entry.pending) {
         entry.pending = work;
         pending_count += 1;
     } else {
-        if(work.kind == ReindexKind::Rebuild) {
-            entry.pending->kind = ReindexKind::Rebuild;
+        if(work.kind == ReindexKind::Rebuild ||
+           (work.kind == ReindexKind::VariantLost &&
+            entry.pending->kind == ReindexKind::Check)) {
+            entry.pending->kind = work.kind;
         }
         entry.pending->diagnostics = entry.pending->diagnostics || work.diagnostics;
     }
@@ -109,6 +123,9 @@ ReindexQueue::FinishOutcome ReindexQueue::finish(const TakenReindex& taken,
         return FinishOutcome::Dropped;
     }
     it->second.dispatched.reset();
+    if(it->second.variant_seq == taken.seq) {
+        it->second.variant_seq = 0;
+    }
     if(it->second.pending) {
         if(preserve_diagnostics) {
             it->second.pending->diagnostics = true;
@@ -124,7 +141,7 @@ bool ReindexQueue::outdated(const TakenReindex& taken) const {
     if(it == entries.end() || !it->second.dispatched || it->second.dispatched->seq != taken.seq) {
         return true;
     }
-    return it->second.content_seq > taken.seq;
+    return it->second.content_seq > taken.seq || it->second.variant_seq > taken.seq;
 }
 
 ReindexQueue::FailureResult ReindexQueue::on_dispatch_failure(const TakenReindex& taken,
@@ -136,9 +153,9 @@ ReindexQueue::FailureResult ReindexQueue::on_dispatch_failure(const TakenReindex
     auto& entry = it->second;
     entry.dispatched.reset();
 
-    // A newer Rebuild recording already superseded this dispatch: preserve
-    // the newer pending work and its fresh retry budget untouched.
-    if(entry.content_seq > taken.seq) {
+    // A newer content or variant-repair booking owns the work: preserve its
+    // pending state and fresh retry budget untouched.
+    if(entry.content_seq > taken.seq || entry.variant_seq > taken.seq) {
         return {.decision = FailureDecision::Outdated, .wake_through = taken.seq};
     }
 
@@ -160,17 +177,27 @@ ReindexQueue::FailureResult ReindexQueue::on_dispatch_failure(const TakenReindex
     }
 
     // Merge the failed dispatch's work back into `pending` with a fresh
-    // sequence while preserving `content_seq` and `requeues`.
+    // sequence while preserving `content_seq` and `requeues`. A repair the
+    // failed attempt was expected to satisfy needs a new owner.
+    auto work = taken.work;
+    if(entry.variant_seq == taken.seq) {
+        work.kind = ReindexKind::VariantLost;
+    }
     seq += 1;
     entry.latest_seq = seq;
+    if(work.kind == ReindexKind::VariantLost) {
+        entry.variant_seq = seq;
+    }
     if(!entry.pending) {
-        entry.pending = taken.work;
+        entry.pending = work;
         pending_count += 1;
     } else {
-        if(taken.work.kind == ReindexKind::Rebuild) {
-            entry.pending->kind = ReindexKind::Rebuild;
+        if(work.kind == ReindexKind::Rebuild ||
+           (work.kind == ReindexKind::VariantLost &&
+            entry.pending->kind == ReindexKind::Check)) {
+            entry.pending->kind = work.kind;
         }
-        entry.pending->diagnostics = entry.pending->diagnostics || taken.work.diagnostics;
+        entry.pending->diagnostics = entry.pending->diagnostics || work.diagnostics;
     }
     if(queued_files.insert(taken.id).second) {
         order.push_back(taken.id);

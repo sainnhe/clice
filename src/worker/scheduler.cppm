@@ -80,6 +80,13 @@ struct SchedulerSample {
     std::size_t stateless_processes = 0;
 };
 
+/// Cumulative scheduler time, integrated approximately between samples.
+struct SchedulerMetrics {
+    std::uint64_t background_worker_ms = 0;
+
+    std::uint64_t memory_waiting_ms = 0;
+};
+
 /// One look at a stateless worker in service, taken with a SchedulerSample.
 struct WorkerSample {
     std::size_t slot = 0;
@@ -243,6 +250,10 @@ public:
     void user_activity(SchedulerTime now);
 
     void sample(SchedulerSample sample, llvm::ArrayRef<WorkerSample> workers, SchedulerTime now);
+
+    SchedulerMetrics metrics() const {
+        return cumulative;
+    }
 
     /// The actions decided since the last call, in order.
     std::vector<SchedulerAction> take_actions() {
@@ -529,6 +540,14 @@ private:
     std::vector<std::uint64_t> peaks;
 
     std::vector<SchedulerAction> actions;
+
+    SchedulerMetrics cumulative;
+
+    std::optional<SchedulerTime> last_metrics_sample;
+
+    /// The last dispatch pass could not admit a background request because
+    /// memory_admits rejected it.
+    bool memory_blocked = false;
 };
 
 }  // namespace clice

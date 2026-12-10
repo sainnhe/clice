@@ -148,7 +148,7 @@ ZEST_CASE(StartBooksOwed) {
     // Before its owner starts it the index runs no pass, and what is booked
     // waits. The start books what the index owes — every member it holds
     // nothing of and every outdated unit as Check, every unit owed the
-    // variants a rebuild discarded as Rebuild — and runs the pass.
+    // variants a rebuild discarded as VariantLost — and runs the pass.
     IndexerFixture f;
     f.project.settings.workers.background_delay_ms = 0;
     auto unindexed = list_unit(f.project.cdb, "/fake/unindexed.cpp");
@@ -175,7 +175,7 @@ ZEST_CASE(StartBooksOwed) {
     f.background.start();
     ZEXPECT(IndexerFixture::pending_kind(f.queue, unindexed) == ReindexKind::Check);
     ZEXPECT(IndexerFixture::pending_kind(f.queue, outdated) == ReindexKind::Check);
-    ZEXPECT(IndexerFixture::pending_kind(f.queue, owed) == ReindexKind::Rebuild);
+    ZEXPECT(IndexerFixture::pending_kind(f.queue, owed) == ReindexKind::VariantLost);
     ZEXPECT(IndexerFixture::pending_kind(f.queue, edited) == ReindexKind::Rebuild);
     ZEXPECT(!f.queue.contains(current));
     ZEXPECT(!f.background.idle());

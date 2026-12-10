@@ -358,7 +358,7 @@ async::task<> Project::save(index::SearchRebuild search, bool include_index) {
     while(retry) {
         auto report = co_await write_database(search, include_index);
         retry = report.owes_retry;
-        owed |= !report.reindex().empty();
+        owed |= report.owes_reindex();
         take_report(report);
         // No more indexing is queued, so no save is due for a while: the
         // file may shrink — unless a file was queued while the save ran. A
@@ -367,7 +367,7 @@ async::task<> Project::save(index::SearchRebuild search, bool include_index) {
            background_index.queue().queued() == 0) {
             report = co_await shrink_database();
             retry = report.owes_retry;
-            owed |= !report.reindex().empty();
+            owed |= report.owes_reindex();
             take_report(report);
         }
     }
@@ -379,6 +379,13 @@ async::task<> Project::save(index::SearchRebuild search, bool include_index) {
 }
 
 void Project::take_report(const index::IndexReport& report, ReindexKind kind) {
+    for(auto loss: report.variant_lost()) {
+        LOG_PERF("index",
+                 "event=variant_lost unit={} file={}",
+                 file_table.resolve(loss.unit),
+                 file_table.resolve(loss.file));
+        background_index.enqueue(loss.unit, ReindexKind::VariantLost);
+    }
     for(auto id: report.reindex()) {
         background_index.enqueue(id, kind);
     }

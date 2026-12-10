@@ -23,10 +23,14 @@ enum class ReindexKind : std::uint8_t {
     /// current data (or if skipped-body diagnostics were requested). Does not
     /// outdate an in-flight dispatch or reset the lost-run retry budget.
     Check,
+    /// Restore a variant discarded by another unit's rebuild. An in-flight
+    /// dispatch with no newer pending work may satisfy the repair; otherwise
+    /// the newest repair outdates older attempts.
+    VariantLost,
     /// Enter compilation without the outer `index_holds()` shortcut (used for
-    /// content/command/module-provider changes and discarded variants). A new
-    /// Rebuild recording outdates an older in-flight dispatch, resets the
-    /// lost-run retry budget, and dominates Check when merged.
+    /// content/command/module-provider changes). A new Rebuild recording
+    /// outdates an older in-flight dispatch, resets the lost-run retry budget,
+    /// and dominates the other kinds when merged.
     Rebuild,
 };
 
@@ -38,8 +42,9 @@ enum class ReindexKind : std::uint8_t {
 /// - Every live entry has `pending`, `dispatched`, or both.
 /// - `pending` holds only work not yet taken; `dispatched` is immutable once
 ///   taken and never modified by later recordings.
-/// - Every external `record()` allocates a globally increasing sequence; only
-///   `Rebuild` advances `content_seq` and resets the lost-run retry budget.
+/// - Every external `record()` allocates a globally increasing sequence, except
+///   a `VariantLost` repair absorbed by a sole in-flight dispatch. `Rebuild`
+///   advances `content_seq` and resets the lost-run retry budget.
 /// - Restoring a failed dispatch merges its `Work` into `pending` with a fresh
 ///   sequence while preserving `content_seq` and the retry budget.
 /// - Physical positions in `order` are deduplicated by `queued_files` so a
@@ -109,7 +114,8 @@ public:
     /// Record (or merge into) pending work for `id`, queueing a physical slot
     /// unless `id` already holds an unconsumed one. Leaves any in-flight
     /// `dispatched` snapshot untouched. `Rebuild` advances `content_seq` and
-    /// resets the lost-run retry budget.
+    /// resets the lost-run retry budget. `VariantLost` instead lets a sole
+    /// in-flight dispatch satisfy the repair.
     void record(Fid id, Work work);
 
     void record(Fid id, ReindexKind kind, bool diagnostics = false) {
@@ -189,8 +195,8 @@ public:
     FinishOutcome finish(const TakenReindex& taken, bool preserve_diagnostics = false);
 
     /// True if `taken` no longer names the entry's active dispatch (cleared or
-    /// recreated) or a newer `Rebuild` recording overtook it. A `Check`
-    /// recording does NOT outdate an in-flight dispatch.
+    /// recreated), or a newer `Rebuild` or variant repair overtook it. A
+    /// `Check` recording does NOT outdate an in-flight dispatch.
     bool outdated(const TakenReindex& taken) const;
 
     /// Consume a failed dispatch if it still matches `entry.dispatched`: drop
@@ -218,6 +224,7 @@ public:
         pass_end = 0;
         queued_files.clear();
         moved_files.clear();
+        pending_count = 0;
     }
 
 private:
@@ -234,6 +241,10 @@ private:
         /// recording or retry bumps `latest_seq` without discarding an
         /// in-flight run.
         std::uint64_t content_seq = 0;
+
+        /// The sequence number of the attempt expected to restore a lost
+        /// variant; zero when none is owed. An older attempt is outdated.
+        std::uint64_t variant_seq = 0;
 
         /// Lost-run requeues of this entry. Bounds the damage of a file whose
         /// runs keep dying without the worker naming it (e.g. an OOM kill).
@@ -340,7 +351,7 @@ public:
     /// Passes run from now on, as `options` say: what was booked so far,
     /// and what the index owes — every member it holds nothing of and every
     /// unit outdated (ProjectIndex::mark_outdated) as `Check`, and the units
-    /// owed variants a rebuild discarded as `Rebuild`.
+    /// owed variants a rebuild discarded as `VariantLost`.
     void start(BackgroundOptions options = {});
 
     /// Passes run: started and not stopped.
@@ -366,10 +377,10 @@ public:
     }
 
     /// Book a reindex of the file. A file booked twice keeps a single queue
-    /// entry; `Rebuild` dominates `Check` and `diagnostics` combines with OR.
-    /// False for a file the build does not compile as a unit, or one a rule
-    /// keeps out of the index: nothing is booked and no attempt will ever
-    /// finish.
+    /// entry; kinds obey Rebuild > VariantLost > Check and `diagnostics`
+    /// combines with OR. False for a file the build does not compile as a
+    /// unit, or one a rule keeps out of the index: nothing is booked and no
+    /// attempt will ever finish.
     bool enqueue(Fid file, ReindexKind kind, bool diagnostics = false);
 
     /// Someone is reading the file through the index and nothing serves it
@@ -580,6 +591,14 @@ public:
         return indexed_units;
     }
 
+    std::size_t discarded() const {
+        return discarded_units;
+    }
+
+    std::uint64_t discarded_worker_ms() const {
+        return discarded_worker_time;
+    }
+
 private:
     friend struct testing::IndexerFixture;
 
@@ -653,6 +672,10 @@ private:
     llvm::DenseMap<Fid, SkippedDiagnostics> skipped;
 
     std::size_t indexed_units = 0;
+
+    std::size_t discarded_units = 0;
+
+    std::uint64_t discarded_worker_time = 0;
 
     struct AttemptWait {
         std::uint64_t seq;
